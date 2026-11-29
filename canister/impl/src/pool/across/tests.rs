@@ -682,3 +682,62 @@ fn refund_waits_for(mut payout: EvmPayout) {
     payout.reclaim = Some(Reclaim::Pending);
     assert!(!unread_refundable(std::slice::from_ref(&payout), usdc(10), 2_000));
 }
+
+/// Y5 of the xhigh review (2026-11-29): a payout whose receipt showed no deposit, stopped for a
+/// human, is owed back from its signed Across step: a refund that may be its own (past the
+/// step's fill deadline, covering its amount) waits, never booked as the canister's surplus.
+#[test]
+fn a_refund_waits_for_a_stopped_payout_owed_back_from_its_step() {
+    crate::storage::on_fresh_memory(|| {
+        crate::storage::init();
+        let id = crate::storage::pool::tests::waiting_withdrawal(
+            "0x1111111111111111111111111111111111111111".parse().unwrap(),
+        );
+        let mut payout = crate::storage::pool::payout(id).unwrap();
+        let deposit = types::swapic::across::AcrossDeposit {
+            periphery: EvmAddress::new([0x97; 20]),
+            spoke_pool: EvmAddress::new([0x4e; 20]),
+            input_token: EvmAddress::new([0x83; 20]),
+            output_token: EvmAddress::new([0x8a; 20]),
+            output_amount: alloy_primitives::U256::from(1u8),
+            min_expected: alloy_primitives::U256::from(1u8),
+            depositor: EvmAddress::new([0x8f; 20]),
+            recipient: EvmAddress::new([0x77; 20]),
+            destination_chain_id: 56,
+            exclusive_relayer: EvmAddress::ZERO,
+            quote_timestamp: 1_000,
+            fill_deadline: 1_500,
+            exclusivity: 0,
+            message: Vec::new(),
+        };
+        let order = types::swapic::Order {
+            r#ref: [1; 32].into(),
+            payer: alloy_primitives::Address::repeat_byte(0x8f),
+            tokenIn: alloy_primitives::Address::repeat_byte(0x83),
+            amountIn: alloy_primitives::U256::from(1u8),
+            deadline: alloy_primitives::U256::from(1_800_000_000u64),
+            steps: vec![types::swapic::Step {
+                target: alloy_primitives::Address::repeat_byte(0x97),
+                data: deposit.calldata().into(),
+                token: alloy_primitives::Address::repeat_byte(0x83),
+                min: alloy_primitives::U256::from(1u8),
+                writes: Vec::new(),
+            }],
+            payout: types::swapic::Payout {
+                token: alloy_primitives::Address::ZERO,
+                recipient: alloy_primitives::Address::ZERO,
+                minOut: alloy_primitives::U256::ZERO,
+            },
+            memo: Vec::new().into(),
+        };
+        payout.order = Some(types::pool::payout::PinnedOrder {
+            order_id: [2; 32],
+            order: types::swapic::encode_order(&order),
+            gas_limit: 400_000,
+            deadline_s: 1_800_000_000,
+        });
+        let amount = payout.amount.unwrap();
+        assert!(unread_refundable(std::slice::from_ref(&payout), amount, 2_000));
+        assert!(!unread_refundable(std::slice::from_ref(&payout), amount, 1_499));
+    });
+}

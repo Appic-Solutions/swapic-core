@@ -440,11 +440,14 @@ pub fn credited(owed: &[(u64, TokenAmount, u64)], amount: TokenAmount) -> Option
 /// stopped for a human), its fill deadline past (Across refunds no deposit before it), and its
 /// deposit within the refund.
 pub fn unread_refundable(payouts: &[EvmPayout], amount: TokenAmount, now_s: u64) -> bool {
+    // a payout whose receipt showed no deposit, stopped for a human, is owed back from its
+    // signed step: a refund that may be its own waits for the human too, never booked as the
+    // canister's surplus (Y5 of the xhigh review, 2026-11-29)
     payouts.iter().any(|payout| {
         payout.reclaim.is_none()
-            && payout.across.as_ref().is_some_and(|out| {
-                out.fill_deadline() <= now_s && out.relay.input_amount <= amount
-            })
+            && payout
+                .across_owed_back()
+                .is_some_and(|(input, deadline)| deadline <= now_s && input <= amount)
     })
 }
 
