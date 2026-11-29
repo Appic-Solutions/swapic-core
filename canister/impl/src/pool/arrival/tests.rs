@@ -2138,3 +2138,96 @@ fn a_deposit_owned_by_the_anonymous_principal_is_held() {
         None
     );
 }
+
+/// The finding of 2026-11-29 (item 2): anyone may send the transaction that receives a CCTP
+/// message to the canister, or fills an Across deposit to it, from a contract that also emits
+/// thousands of logs, and its receipt outgrows the read. Its block's logs of the emitters a
+/// proof reads rebuild the receipt instead, proving exactly what the whole receipt proves: a
+/// real fill on Base, among a stranger's logs of the same block and a log a reorg removed.
+/// Before, such an arrival could never be read, and its money sat at the canister unbooked.
+#[test]
+fn a_receipt_too_large_is_rebuilt_from_its_blocks_logs() {
+    let fills: Value =
+        serde_json::from_str(include_str!("../across/samples/bsc_to_base_fill.json")).unwrap();
+    let raw = fills["fill"].clone();
+    let whole = Receipt::parse(&raw).unwrap();
+    let canister = address("0xf3b0042a0a3b6acb78122a6f6ead0f667a18059e");
+    let pool = PoolChain {
+        canister,
+        across: Some(crate::pool::across::AcrossPool {
+            chain: ChainId::BASE,
+            spoke_pool: address("0x09aea4b2242abc8bb4bb78d537a67a245a7bec64"),
+            usdc: address("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"),
+            canister,
+            origins: vec![ChainId::BSC],
+        }),
+        usdc: address("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"),
+        ..base()
+    };
+    let logs = raw["logs"].as_array().unwrap().clone();
+    // a stranger's transaction in the same block, and a log a reorg removed
+    let mut stranger = logs[0].clone();
+    stranger["transactionHash"] = json!(format!("0x{}", "77".repeat(32)));
+    let mut removed = logs[0].clone();
+    removed["removed"] = json!(true);
+    removed["logIndex"] = json!("0x7fff");
+    // the provider's two answers, in the block's order: the transfers to the canister, then
+    // the other emitters' logs
+    let is_transfer = |log: &Value| {
+        log["topics"][0] == json!(format!("0x{}", hex::encode(types::swapic::topics::transfer())))
+    };
+    let transfers: Vec<Value> = logs.iter().filter(|log| is_transfer(log)).cloned().collect();
+    let mut others: Vec<Value> = logs.iter().filter(|log| !is_transfer(log)).cloned().collect();
+    others.insert(0, stranger);
+    others.push(removed);
+    let pages = [Value::Array(transfers), Value::Array(others)];
+    let rebuilt = receipt_from_logs(whole.tx, whole.block, &pages).unwrap();
+    assert_eq!(rebuilt, whole);
+    assert_eq!(find(&rebuilt, None, &pool), find(&whole, None, &pool));
+    // another block's logs are not this transaction's, and a transaction with none there
+    // proves nothing
+    let elsewhere = BlockNumber::new(whole.block.get() + 1);
+    assert!(matches!(
+        receipt_from_logs(whole.tx, elsewhere, &pages),
+        Err(PoolError::BadArrival(_))
+    ));
+    assert!(matches!(
+        receipt_from_logs(TxHash::new([0x55; 32]), whole.block, &pages),
+        Err(PoolError::BadArrival(_))
+    ));
+    // the filters ask exactly the block, the canister's USDC transfers, and the emitters
+    let [usdc, emitters] = proof_log_filters(&pool, whole.block);
+    let at = format!("0x{:x}", whole.block.get());
+    assert_eq!((usdc["fromBlock"].clone(), usdc["toBlock"].clone()), (json!(at), json!(at)));
+    assert_eq!(usdc["topics"][2], json!(hex0x(&canister.to_word())));
+    let named: Vec<String> = emitters["address"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|one| one.as_str().unwrap().to_lowercase())
+        .collect();
+    assert!(named.contains(&"0x09aea4b2242abc8bb4bb78d537a67a245a7bec64".to_string()));
+    assert!(named.contains(&pool.transmitter.to_string().to_lowercase()));
+}
+
+/// The rebuilt receipt is judged at the depth counted from the block every node agreed on,
+/// as a whole one is: a head no node sees yet answers for now, never a proof.
+#[test]
+fn a_rebuilt_receipt_is_judged_on_the_agreed_header() {
+    let fills: Value =
+        serde_json::from_str(include_str!("../across/samples/bsc_to_base_fill.json")).unwrap();
+    let raw = fills["fill"].clone();
+    let whole = Receipt::parse(&raw).unwrap();
+    let logs = Value::Array(raw["logs"].as_array().unwrap().clone());
+    let head = BlockNumber::new(whole.block.get() + 1_000);
+    let header = |number: BlockNumber| {
+        Ok(json!({"number": format!("0x{:x}", number.get()), "hash": "0xab", "timestamp": "0x6ad5e897"}))
+    };
+    let answers = |header| vec![Ok(logs.clone()), Ok(Value::Array(vec![])), header];
+    let judged = based_on_logs(whole.tx, whole.block, head, answers(header(named_block(head))), &base());
+    assert_eq!(judged.map(|receipt| receipt.logs), Ok(whole.logs.clone()));
+    assert!(matches!(
+        based_on_logs(whole.tx, whole.block, head, answers(Ok(Value::Null)), &base()),
+        Err(PoolError::Unavailable(_))
+    ));
+}

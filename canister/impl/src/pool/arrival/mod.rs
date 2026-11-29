@@ -1417,26 +1417,166 @@ pub fn based(
 /// receipt ([`HEADER_BEHIND`] below it); the depth is counted from that agreed block
 /// ([`based`]).
 pub async fn read_base(chain: &PoolChain, tx: TxHash) -> Result<Receipt, PoolError> {
+    read_base_at(chain, tx, None).await
+}
+
+/// [`read_base`], `tx` known to be in `block`: a receipt larger than the read (a transaction
+/// that also emits thousands of logs, which anyone may send for cents, receiving a CCTP
+/// message to the canister first or filling an Across deposit to it) is rebuilt from the
+/// block's logs of the emitters a proof reads ([`receipt_from_logs`]). Before, such an
+/// arrival could never be read, and its money sat at the canister unbooked.
+pub async fn read_base_at(
+    chain: &PoolChain,
+    tx: TxHash,
+    block: Option<BlockNumber>,
+) -> Result<Receipt, PoolError> {
     let head = rpc::head(chain.chain)
         .await
         .map_err(|failure| PoolError::Unavailable(format!("the head: {failure:?}")))?;
     let named = named_block(head);
+    let header = (
+        "eth_getBlockByNumber",
+        json!([format!("0x{:x}", named.get()), false]),
+        Keep::Header,
+    );
     let calls = [
         (
             "eth_getTransactionReceipt",
             json!([hex0x(tx.as_ref())]),
             Keep::Receipt,
         ),
-        (
-            "eth_getBlockByNumber",
-            json!([format!("0x{:x}", named.get()), false]),
-            Keep::Header,
-        ),
+        header.clone(),
     ];
-    let answers = rpc::rpc_batch_agreed(chain.chain, &calls, MAX_RECEIPT_BYTES)
-        .await
+    match rpc::rpc_batch_agreed(chain.chain, &calls, MAX_RECEIPT_BYTES).await {
+        Ok(answers) => based(tx, head, answers, chain),
+        Err(RpcError::AnswerTooLarge { cap }) => {
+            let Some(block) = block else {
+                return Err(unavailable(RpcError::AnswerTooLarge { cap }));
+            };
+            let [usdc, others] = proof_log_filters(chain, block);
+            let calls = [
+                ("eth_getLogs", json!([usdc]), Keep::Whole),
+                ("eth_getLogs", json!([others]), Keep::Whole),
+                header,
+            ];
+            let answers = rpc::rpc_batch_agreed(chain.chain, &calls, MAX_RECEIPT_BYTES)
+                .await
+                .map_err(unavailable)?;
+            based_on_logs(tx, block, head, answers, chain)
+        }
+        Err(error) => Err(unavailable(error)),
+    }
+}
+
+/// The two `eth_getLogs` filters of `block` that hold every log a pool arrival's proof reads
+/// on the pool chain: the USDC transfers to the canister, and every log of Swapic, the
+/// Runner, CCTP's MessageTransmitter, Eco's Portal and Across's SpokePool there.
+pub fn proof_log_filters(chain: &PoolChain, block: BlockNumber) -> [Value; 2] {
+    let at = format!("0x{:x}", block.get());
+    let mut emitters = vec![chain.swapic, chain.runner, chain.transmitter];
+    emitters.extend(chain.eco_portal);
+    emitters.extend(chain.across.as_ref().map(|across| across.spoke_pool));
+    [
+        json!({
+            "address": chain.usdc.to_string(),
+            "topics": [hex0x(&topics::transfer()), null, hex0x(&chain.canister.to_word())],
+            "fromBlock": at,
+            "toBlock": at,
+        }),
+        json!({
+            "address": emitters.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "fromBlock": at,
+            "toBlock": at,
+        }),
+    ]
+}
+
+/// `tx`'s receipt in `block` as far as a proof reads it, from the agreed `eth_getLogs`
+/// answers of [`proof_log_filters`], pure: its logs among them (any a reorg removed left out),
+/// in their order, and a success, since a transaction that reverted leaves no log at all.
+/// None of its logs there: not this block's, or it moved nothing a proof reads.
+pub fn receipt_from_logs(
+    tx: TxHash,
+    block: BlockNumber,
+    answers: &[Value],
+) -> Result<Receipt, PoolError> {
+    let tx_text = hex0x(tx.as_ref());
+    let mut logs = Vec::new();
+    for answer in answers {
+        let page = answer
+            .as_array()
+            .ok_or_else(|| PoolError::Unavailable("a log answer is not a list".to_string()))?;
+        for log in page {
+            let ours = log
+                .get("transactionHash")
+                .and_then(Value::as_str)
+                .is_some_and(|hash| hash.eq_ignore_ascii_case(&tx_text));
+            let removed = log.get("removed").and_then(Value::as_bool) == Some(true);
+            let in_block = log
+                .get("blockNumber")
+                .and_then(Value::as_str)
+                .and_then(parse_block_number)
+                == Some(block);
+            if ours && !removed && in_block {
+                logs.push(Log::parse(log, None).ok_or_else(|| {
+                    PoolError::BadArrival("a log of the transaction does not read".to_string())
+                })?);
+            }
+        }
+    }
+    if logs.is_empty() {
+        return Err(PoolError::BadArrival(format!(
+            "the transaction left no log a proof reads in block {block}"
+        )));
+    }
+    logs.sort_by_key(|log| log.index);
+    logs.dedup_by_key(|log| log.index);
+    Ok(Receipt {
+        tx,
+        block,
+        success: true,
+        logs,
+    })
+}
+
+/// [`based`] on the agreed answers of [`proof_log_filters`] and the header of the block named
+/// from `head`: the receipt they rebuild, its depth counted from that agreed block.
+pub fn based_on_logs(
+    tx: TxHash,
+    block: BlockNumber,
+    head: BlockNumber,
+    answers: Vec<Result<Value, RpcError>>,
+    chain: &PoolChain,
+) -> Result<Receipt, PoolError> {
+    let named = named_block(head);
+    let mut answers = answers.into_iter();
+    let mut pages = Vec::new();
+    for _ in 0..2 {
+        pages.push(
+            answers
+                .next()
+                .ok_or_else(|| PoolError::Unavailable("no log answer".to_string()))?
+                .map_err(unavailable)?,
+        );
+    }
+    let header = answers
+        .next()
+        .ok_or_else(|| PoolError::Unavailable("no head answer".to_string()))?
         .map_err(unavailable)?;
-    based(tx, head, answers, chain)
+    if crate::agreed::Header::parse(&header).map(|header| header.number) != Some(named) {
+        return Err(PoolError::Unavailable(
+            "the head is not a block every node sees yet".to_string(),
+        ));
+    }
+    let receipt = receipt_from_logs(tx, block, &pages)?;
+    let largest = receipt
+        .transfers_to(chain)
+        .into_iter()
+        .map(|(_, _, amount)| amount)
+        .max()
+        .unwrap_or(TokenAmount::ZERO);
+    deep_enough(receipt.block, named, chain.chain, largest)?;
+    Ok(receipt)
 }
 
 /// What the agreed `answers` (a receipt of `tx` and the header of the block named from `head`)
@@ -1693,10 +1833,11 @@ pub async fn prove_refunds(
 /// transfer to the canister in it, recording nothing: what a move's arrival reads.
 pub async fn read_found(
     base_tx: TxHash,
+    block: Option<BlockNumber>,
     source: Option<(ChainId, TxHash)>,
 ) -> Result<Vec<Found>, PoolError> {
     let chain = pool_chain().await?;
-    let base = read_base(&chain, base_tx).await?;
+    let base = read_base_at(&chain, base_tx, block).await?;
     found_in(&chain, &base, source).await
 }
 
@@ -1739,10 +1880,11 @@ async fn found_in(
 /// transfer to the canister in it, and records them on `given`'s terms.
 pub async fn read_and_record(
     base_tx: TxHash,
+    block: Option<BlockNumber>,
     source: Option<(ChainId, TxHash)>,
     given: &Given,
 ) -> Result<Recorded, PoolError> {
-    let found = read_found(base_tx, source).await?;
+    let found = read_found(base_tx, block, source).await?;
     // after the last read: the credited set, the pool's guard and the append are in this
     // one message
     pool::require_running()?;
@@ -1797,6 +1939,9 @@ pub async fn note(arrival: PoolArrival) -> Result<PoolArrivalOutcome, PoolError>
         )));
     }
     let src_chain = ChainId::new(arrival.src_chain);
+    // the reporter's word for where `base_tx` is: read only when its receipt is too large,
+    // and only its logs of that block prove anything
+    let block = arrival.base_block.map(BlockNumber::new);
     let handed = arrival.memo.is_some();
     // every check that needs no outcall comes first, the memo's decoding among them
     let given = arrival
@@ -1820,9 +1965,9 @@ pub async fn note(arrival: PoolArrival) -> Result<PoolArrivalOutcome, PoolError>
         .is_some_and(|given| awaits_terms(base_tx, given.r#ref, now));
     pool::report_guard::admit(base_tx, now, awaited)?;
     let recorded = match given {
-        Some(given) => read_and_record(base_tx, source, &given).await?,
+        Some(given) => read_and_record(base_tx, block, source, &given).await?,
         // no memo handed over: the chain's own, or the transfer awaits its terms
-        None => read_memo_and_record(base_tx, source, src_chain).await?,
+        None => read_memo_and_record(base_tx, block, source, src_chain).await?,
     };
     let credited = recorded
         .mine

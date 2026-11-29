@@ -37,7 +37,7 @@ mod tests;
 
 use crate::guards::require_not_halted;
 use crate::pool::arrival::{
-    self, find, needs_source, read_base, record, FillReads, Judge, PoolChain, Proof, Receipt,
+    self, find, needs_source, record, FillReads, Judge, PoolChain, Proof, Receipt,
 };
 use crate::rpc::{self, hex0x, parse_block_number, parse_hash32, RpcError};
 use crate::state::Store;
@@ -274,7 +274,10 @@ pub trait BaseReads: FillReads {
     /// `eth_getLogs` of the USDC transfers to the canister over `from..=to`.
     async fn transfers(&self, from: BlockNumber, to: BlockNumber) -> Result<Value, RpcError>;
     /// The receipt of `tx`, at the crediting depth.
-    async fn receipt(&self, tx: TxHash) -> Result<Receipt, PoolError>;
+    /// `tx`'s receipt on the pool chain, `block` the one its transfer was logged in when
+    /// known (a receipt too large to read whole is rebuilt from that block's logs).
+    async fn receipt(&self, tx: TxHash, block: Option<BlockNumber>)
+        -> Result<Receipt, PoolError>;
     /// The memos the chain shows for the deposits among `found` in `tx`
     /// (`arrival::memos_from_chain`); an error for a read that failed for now.
     async fn memos(
@@ -318,8 +321,12 @@ impl BaseReads for LiveBase<'_> {
         .map(|mut answers| answers.pop().unwrap_or(Value::Null))
     }
 
-    async fn receipt(&self, tx: TxHash) -> Result<Receipt, PoolError> {
-        read_base(self.0, tx).await
+    async fn receipt(
+        &self,
+        tx: TxHash,
+        block: Option<BlockNumber>,
+    ) -> Result<Receipt, PoolError> {
+        crate::pool::arrival::read_base_at(self.0, tx, block).await
     }
 
     async fn memos(
@@ -445,7 +452,7 @@ async fn read_kept_aside(
     let mut gone = Vec::new();
     for tx in kept {
         report.receipts += 1;
-        let base = match reads.receipt(tx).await {
+        let base = match reads.receipt(tx, None).await {
             Ok(base) => base,
             Err(PoolError::BadArrival(why)) => {
                 report.alert(format!(
@@ -539,7 +546,7 @@ pub async fn backup(
     let mut failed: Option<Position> = None;
     for (tx, first) in plan.read {
         report.receipts += 1;
-        let base = match reads.receipt(tx).await {
+        let base = match reads.receipt(tx, Some(first.0)).await {
             Ok(base) => base,
             // a receipt that can never be read is passed over
             Err(PoolError::BadArrival(why)) => {

@@ -119,6 +119,9 @@ pub struct PoolArrival {
     /// the transfer's proof carries. None: the canister reads it from the order's
     /// `OrderStarted` itself.
     pub memo: Option<Vec<u8>>,
+    /// The block `base_tx` is in, read only when its receipt is too large to read whole: its
+    /// logs there prove the arrival instead. None: the receipt alone.
+    pub base_block: Option<u64>,
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]

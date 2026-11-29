@@ -794,6 +794,9 @@ type PoolArrival = record {
   // the transfer's proof carries. None: the canister reads it from the order's
   // `OrderStarted` itself.
   memo : opt blob;
+  // The block `base_tx` is in, read only when its receipt is too large to read whole: its
+  // logs there prove the arrival instead. None: the receipt alone.
+  base_block : opt nat64;
   // The chain the order ran on: the pool chain for a same-chain deposit.
   src_chain : nat64;
   // The order's own transaction on `src_chain`; empty when it is `base_tx`.
