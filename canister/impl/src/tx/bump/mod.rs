@@ -13,6 +13,11 @@ use super::*;
 /// would postpone the fee bump every thirty seconds and the transaction would sit
 /// underpriced forever.
 pub(super) async fn push_again(entry: &OutboxEntry, chain_id: ChainId, now: Timestamp) {
+    // the entry as the pass read it, before its reads awaited: one closed or replaced
+    // meanwhile is never pushed again (a receipt read that failed reaches here too)
+    if !still_open(entry) {
+        return;
+    }
     let (Some(_), Some(since_first)) = (entry.sent_for(now), entry.out_for(now)) else {
         return;
     };
@@ -33,6 +38,14 @@ pub(super) async fn push_again(entry: &OutboxEntry, chain_id: ChainId, now: Time
         // entry's, so they keep going out on the rebroadcast cadence below.
     }
     rebroadcast(entry, now);
+}
+
+/// Whether `entry` is still the open entry the outbox holds at its nonce: sent, and the same
+/// transaction.
+pub(super) fn still_open(entry: &OutboxEntry) -> bool {
+    outbox::get(entry.key()).is_some_and(|current| {
+        current.status == OutboxStatus::Sent && current.tx_hash() == entry.tx_hash()
+    })
 }
 
 /// The entry's current bytes queued to go out again once [`REBROADCAST_AFTER`] has passed

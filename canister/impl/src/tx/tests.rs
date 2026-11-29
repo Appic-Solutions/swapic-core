@@ -1647,3 +1647,29 @@ fn a_cancel_is_signed_at_its_chains_own_estimate() {
     assert_eq!(cancel_gas_of(Some(5_000)), CANCEL_GAS_LIMIT);
     assert_eq!(cancel_gas_of(None), CANCEL_GAS_LIMIT);
 }
+
+/// C24 of the review (2026-11-29): an entry is pushed again (rebroadcast or replaced) only
+/// while the outbox still holds it open as the same transaction: one that closed, or was
+/// replaced, while the pass's reads were out never goes out again from the pass's old copy.
+#[test]
+fn only_an_entry_still_open_is_pushed_again() {
+    crate::storage::on_fresh_memory(|| {
+        crate::storage::init();
+        let entry = entry_with(3, 1);
+        assert!(!still_open(&entry), "not in the outbox at all");
+        outbox::put(entry.clone());
+        assert!(still_open(&entry));
+        outbox::put(OutboxEntry {
+            status: OutboxStatus::Queued,
+            ..entry.clone()
+        });
+        assert!(!still_open(&entry), "not out any more");
+        outbox::remove(entry.key());
+        assert!(!still_open(&entry), "closed meanwhile");
+        outbox::put(OutboxEntry {
+            hashes: vec![TxHash::new([0; 32]), TxHash::new([9; 32])],
+            ..entry.clone()
+        });
+        assert!(!still_open(&entry), "replaced meanwhile");
+    });
+}
