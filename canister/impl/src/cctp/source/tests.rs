@@ -282,3 +282,35 @@ fn each_order_of_a_transaction_is_judged_alone() {
         Err(FinishError::Source("paid the canister no fee step"))
     );
 }
+
+/// A source receipt past the 32 KiB the canister's own burns need (an order selling through
+/// several pools first) is read once more at the pool reads' cap; one that fits is read once.
+/// Before, the too large answer was the read's end, and that arrival was never finished.
+#[test]
+fn a_large_source_receipt_is_read_again_at_the_larger_cap() {
+    use crate::test_util::block_on;
+    let asked = std::cell::RefCell::new(Vec::new());
+    let read = block_on(growing(|cap| {
+        asked.borrow_mut().push(cap);
+        async move {
+            match cap {
+                crate::tx::MAX_RECEIPT_BYTES_PER_ITEM => {
+                    Err(rpc::RpcError::AnswerTooLarge { cap })
+                }
+                _ => Ok(cap),
+            }
+        }
+    }));
+    assert_eq!(read, Ok(LARGE_SOURCE_RECEIPT_BYTES));
+    assert_eq!(
+        *asked.borrow(),
+        [crate::tx::MAX_RECEIPT_BYTES_PER_ITEM, LARGE_SOURCE_RECEIPT_BYTES]
+    );
+    asked.borrow_mut().clear();
+    let read = block_on(growing(|cap| {
+        asked.borrow_mut().push(cap);
+        async move { Ok::<_, rpc::RpcError>(cap) }
+    }));
+    assert_eq!(read, Ok(crate::tx::MAX_RECEIPT_BYTES_PER_ITEM));
+    assert_eq!(asked.borrow().len(), 1);
+}
