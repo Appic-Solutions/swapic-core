@@ -1274,8 +1274,9 @@ impl PoolLedger {
                 if let Some(mut deposit) = lookup.deposit(r#ref) {
                     self.close_owed(r#ref, &deposit);
                     // the move fee is Swapic's: off the stakers' free USDC, onto the Base fee
-                    // line, in the step that mints on the rest
-                    let fee = deposit.terms.move_fee;
+                    // line, in the step that mints on the rest; never more than free holds,
+                    // or the lines would pass the balance and latch a shortfall
+                    let fee = deposit.terms.move_fee.min(self.pockets.base.free);
                     self.pockets.base.free = sat_sub(self.pockets.base.free, fee);
                     let mut lines = self.lines();
                     lines.fees_base = sat_add(lines.fees_base, fee);
