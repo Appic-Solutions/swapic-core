@@ -2504,3 +2504,25 @@ fn a_stopped_across_payout_resolves_from_where_its_usdc_is() {
     pool.step(signed(other, order(47))).unwrap();
     assert!(pool.step(stopped(other)).is_err());
 }
+
+/// An Across payout stopped because its receipt showed none of the canister's deposits is
+/// never refunded: its USDC is out on Across, and with no deposit read Across's refund of it
+/// could never be credited to it, so the pool would count it in flight for good while the user
+/// had their ckUSDC back. Marked paid once its fill is found. Before, the refund went through.
+#[test]
+fn an_across_payout_whose_deposit_was_never_read_is_not_refunded() {
+    use crate::pool::payout::PayoutResolution::{MarkPaid, Refund};
+    let mut pool = with_base(funded(usdc(1_000)), usdc(5_000), 0x64, 1);
+    let (id, amount) = across_signed(&mut pool, 0x47);
+    pool.step(stopped(id)).unwrap();
+    let before = pool.ledger.clone();
+    assert!(matches!(
+        pool.step(resolved(id, Refund)),
+        Err(PoolStepError::Terms(why)) if why.contains("never read")
+    ));
+    assert_eq!(pool.ledger.pockets, before.pockets);
+    assert_eq!(pool.ledger.pockets.base.in_flight, amount);
+    pool.step(resolved(id, MarkPaid)).unwrap();
+    assert_eq!(status(&pool, id), PayoutStatus::Paid);
+    assert_eq!(pool.ledger.pockets.base.in_flight, TokenAmount::ZERO);
+}

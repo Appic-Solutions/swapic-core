@@ -764,6 +764,15 @@ impl PoolLedger {
                         ))?;
                     }
                     PayoutResolution::Refund => {
+                        // its USDC out on Across with no deposit read: Across's refund of it
+                        // could never be credited to it, and the pool would count it out for
+                        // good while the user has their money back
+                        if on_across(&self.lines(), &payout) && payout.across.is_none() {
+                            return Err(PoolStepError::Terms(
+                                "an Across payout whose deposit was never read is not \
+                                 refunded: MarkPaid once its fill is found",
+                            ));
+                        }
                         // the lines fell with its withdrawal, and only proof brings them up:
                         // a refund now would pay from stakers
                         if payout.ck.is_some_and(|ck| ck.refund_barred()) {
