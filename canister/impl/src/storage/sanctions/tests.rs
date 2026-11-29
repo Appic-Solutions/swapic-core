@@ -124,3 +124,16 @@ fn an_evm_address_in_any_spelling_is_the_one_entry() {
         assert!(is_sanctioned(&solana));
     });
 }
+
+/// N1 of the final review (2026-11-29): an entry stored under a raw spelling before every
+/// spelling was held under one key is removed by that same spelling.
+#[test]
+fn an_entry_stored_raw_before_is_removed_by_its_spelling() {
+    on_fresh_memory(|| {
+        init();
+        let raw = address("0X833589FCD6EDB6E08F4C7C32D4F71B54BDA02913");
+        SANCTIONED.with(|set| set.borrow_mut().insert(raw.clone(), ()));
+        assert_eq!(len(), 1);
+        assert_eq!(apply(&[], std::slice::from_ref(&raw)), Ok(0));
+    });
+}

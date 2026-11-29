@@ -71,7 +71,13 @@ pub(crate) fn len() -> u64 {
 pub fn apply(add: &[Address], remove: &[Address]) -> Result<u64, SanctionsError> {
     SANCTIONED.with(|set| {
         let mut set = set.borrow_mut();
-        let removed: std::collections::BTreeSet<Address> = remove.iter().map(key).collect();
+        // each as the set holds it now, and as it came: one stored before every spelling was
+        // held under one key is removed by that same spelling too (before, only its key went,
+        // and an entry stored raw could never be removed)
+        let removed: std::collections::BTreeSet<Address> = remove
+            .iter()
+            .flat_map(|address| [key(address), address.clone()])
+            .collect();
         let new: std::collections::BTreeSet<Address> = add
             .iter()
             .map(key)
