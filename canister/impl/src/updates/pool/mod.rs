@@ -250,6 +250,15 @@ pub async fn resolve_deposit(
     let Some(refund) = refund else {
         return Ok(());
     };
+    // a refund is a transaction no call brings a reading for: the gas is read first, as
+    // `resolve_orphan` reads it (before, the signature failed on an aged reading almost
+    // every time); one not read leaves the orphan for `resolve_orphan`
+    if let Err(failure) = crate::gas::ensure_fresh(refund.key.chain).await {
+        return Err(PoolError::Unavailable(format!(
+            "its refund waits for the gas price ({failure:?}), its USDC held as an orphan for \
+             resolve_orphan"
+        )));
+    }
     pool::orphans::send(refund).await.map_err(|error| {
         PoolError::Unavailable(format!(
             "its refund was not signed, its USDC held as an orphan for resolve_orphan: {error:?}"
