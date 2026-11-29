@@ -739,17 +739,18 @@ const CANCEL_GAS_LIMIT: u64 = 21_000;
 /// the price of the moment, which may rise before the cancel lands.
 const CANCEL_GAS_HEADROOM_PCT: u64 = 150;
 
-/// What a cancel's self-transfer is signed with, from the chain's own estimate of it (none
-/// where it was not read): an L2 whose gas carries its L1 data refuses the 21,000 of a plain
-/// transfer as too low (Arbitrum estimated 21,314 on 2026-11-29), and every replacement
-/// keeps the limit, so the nonce and every later one would never mine. The estimate with
-/// headroom, never under 21,000.
-pub(crate) fn cancel_gas_of(estimate: Option<u64>) -> u64 {
-    estimate
-        .map_or(CANCEL_GAS_LIMIT, |gas| {
-            gas.saturating_mul(CANCEL_GAS_HEADROOM_PCT) / 100
-        })
-        .max(CANCEL_GAS_LIMIT)
+/// The most gas a cancel's self-transfer is signed with: an estimate past it is one node's
+/// answer gone wrong, and its chain's gas budget refuses the cancel anyway.
+const CANCEL_GAS_MAX: u64 = 500_000;
+
+/// What a cancel's self-transfer is signed with, from the chain's own estimate of it: an L2
+/// whose gas carries its L1 data refuses the 21,000 of a plain transfer as too low (Arbitrum
+/// estimated 21,314 on 2026-11-29), and every replacement keeps the limit, so the nonce and
+/// every later one would never mine. The estimate with headroom, never under 21,000 nor over
+/// [`CANCEL_GAS_MAX`]. A cancel whose estimate was not read is not signed (the next pass reads
+/// it again): before, it was signed at 21,000.
+pub(crate) fn cancel_gas_of(estimate: u64) -> u64 {
+    (estimate.saturating_mul(CANCEL_GAS_HEADROOM_PCT) / 100).clamp(CANCEL_GAS_LIMIT, CANCEL_GAS_MAX)
 }
 
 /// Spends every nonce that was handed out and never signed for, with a zero-value transfer
@@ -820,7 +821,17 @@ async fn cancel(key: NonceKey) {
         .await
         .ok()
         .and_then(|(_, estimate)| estimate);
+    let Some(estimate) = estimate else {
+        crate::pool::log(&format!(
+            "the cancel of nonce {nonce} on chain {chain_id} waits: its gas was not estimated"
+        ));
+        return;
+    };
     let gas_limit = GasAmount::from(cancel_gas_of(estimate));
+    // the estimate's outcall may have aged the gas reading past its limit: read again
+    if crate::gas::refresh_if_aged(chain_id).await.is_err() {
+        return;
+    }
     let now = Timestamp::from_nanos(ic_cdk::api::time());
     let Ok(fees) = cancel_fees(chain_id, now, gas_limit) else {
         return;

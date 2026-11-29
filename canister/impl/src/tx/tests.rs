@@ -1642,10 +1642,11 @@ fn least_gas_is_the_intrinsic_floor_of_the_data() {
 /// later one of the chain, from ever mining. Where no estimate is read, 21,000.
 #[test]
 fn a_cancel_is_signed_at_its_chains_own_estimate() {
-    assert_eq!(cancel_gas_of(Some(21_314)), 31_971);
-    assert_eq!(cancel_gas_of(Some(21_000)), 31_500);
-    assert_eq!(cancel_gas_of(Some(5_000)), CANCEL_GAS_LIMIT);
-    assert_eq!(cancel_gas_of(None), CANCEL_GAS_LIMIT);
+    assert_eq!(cancel_gas_of(21_314), 31_971);
+    assert_eq!(cancel_gas_of(21_000), 31_500);
+    assert_eq!(cancel_gas_of(5_000), CANCEL_GAS_LIMIT);
+    // one node's answer gone wrong is held to a self-transfer's sane most
+    assert_eq!(cancel_gas_of(u64::MAX), CANCEL_GAS_MAX);
 }
 
 /// C24 of the review (2026-11-29): an entry is pushed again (rebroadcast or replaced) only
