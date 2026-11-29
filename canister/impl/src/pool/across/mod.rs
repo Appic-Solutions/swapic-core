@@ -454,8 +454,8 @@ pub fn owed_back(payouts: &[EvmPayout]) -> Vec<(u64, TokenAmount, u64)> {
         .iter()
         .filter(|payout| payout.reclaim == Some(types::pool::Reclaim::Pending))
         .filter_map(|payout| {
-            let out = payout.across.as_ref()?;
-            Some((payout.id, out.relay.input_amount, out.fill_deadline()))
+            let (input, deadline) = payout.across_owed_back()?;
+            Some((payout.id, input, deadline))
         })
         .collect()
 }

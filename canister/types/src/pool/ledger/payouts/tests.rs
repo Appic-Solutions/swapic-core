@@ -2518,11 +2518,78 @@ fn an_across_payout_whose_deposit_was_never_read_is_not_refunded() {
     let before = pool.ledger.clone();
     assert!(matches!(
         pool.step(resolved(id, Refund)),
-        Err(PoolStepError::Terms(why)) if why.contains("never read")
+        Err(PoolStepError::Terms(why)) if why.contains("cannot be read")
     ));
     assert_eq!(pool.ledger.pockets, before.pockets);
     assert_eq!(pool.ledger.pockets.base.in_flight, amount);
     pool.step(resolved(id, MarkPaid)).unwrap();
     assert_eq!(status(&pool, id), PayoutStatus::Paid);
     assert_eq!(pool.ledger.pockets.base.in_flight, TokenAmount::ZERO);
+}
+
+/// K7 of the final review (2026-11-29): an Across payout whose receipt showed none of the
+/// canister's deposits, stopped for a human, is refunded and owed back from its signed order's
+/// own Across step (its whole amount, after the step's fill deadline), so Across's refund of
+/// it is credited to it and the pool is whole again. One whose step cannot be read is never
+/// refunded (see `an_across_payout_whose_deposit_was_never_read_is_not_refunded`).
+#[test]
+fn an_unread_across_deposit_is_owed_back_from_its_signed_step() {
+    use crate::pool::payout::PayoutResolution::Refund;
+    use alloy_primitives::{Address, U256};
+    let mut pool = with_base(funded(usdc(1_000)), usdc(5_000), 0x64, 1);
+    let before = pool.ledger.clone();
+    across_cap(&mut pool, usdc(1_000_000));
+    let (kind, undo) = icp_swap(usdc(100));
+    let amount = TokenAmount::from(100_000_000_u64 - 60_000);
+    let id = open(&mut pool, kind, undo);
+    pool.step(PoolStep::PayoutAmountKnown {
+        id,
+        amount,
+        received: Some(usdc(100)),
+    })
+    .unwrap();
+    pool.step(PoolStep::PayoutWaiting { id }).unwrap();
+    // its order's step a real swapAndBridge, fill deadline 1,800,000,600
+    let deposit = crate::swapic::across::AcrossDeposit {
+        periphery: crate::evm::EvmAddress::new([0x97; 20]),
+        spoke_pool: crate::evm::EvmAddress::new([0x4e; 20]),
+        input_token: crate::evm::EvmAddress::new([0x83; 20]),
+        output_token: crate::evm::EvmAddress::new([0x8a; 20]),
+        output_amount: U256::from(99_000_000_000_000_000_000u128),
+        min_expected: U256::from(1u8),
+        depositor: crate::evm::EvmAddress::new([0x8f; 20]),
+        recipient: crate::evm::EvmAddress::new([0x77; 20]),
+        destination_chain_id: 56,
+        exclusive_relayer: crate::evm::EvmAddress::ZERO,
+        quote_timestamp: 1_800_000_000,
+        fill_deadline: 1_800_000_600,
+        exclusivity: 0,
+        message: Vec::new(),
+    };
+    let mut pinned = across_order(0x48);
+    let mut order = crate::swapic::decode_order(&pinned.order).unwrap();
+    order.steps[0].data = deposit.calldata().into();
+    order.steps[0].target = Address::repeat_byte(0x97);
+    pinned.order = crate::swapic::encode_order(&order);
+    pool.step(signed(id, pinned)).unwrap();
+    pool.step(stopped(id)).unwrap();
+    pool.step(resolved(id, Refund)).unwrap();
+    assert_eq!(
+        pool.payouts[&id].reclaim,
+        Some(crate::pool::payout::Reclaim::Pending)
+    );
+    assert_eq!(
+        pool.payouts[&id].across_owed_back(),
+        Some((amount, 1_800_000_600))
+    );
+    pool.step(PoolStep::PayoutUndone {
+        id,
+        why: crate::pool::payout::REFUNDED.to_string(),
+        block: Some(15),
+    })
+    .unwrap();
+    // Across's refund of the deposit is credited to it: the pool whole again
+    pool.step(across_refunded(vec![id], amount, TokenAmount::ZERO, 3))
+        .unwrap();
+    assert_eq!(pool.ledger.pockets, before.pockets);
 }
