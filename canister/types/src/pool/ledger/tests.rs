@@ -3030,3 +3030,35 @@ fn a_stake_the_fees_take_whole_is_refused_at_its_arrival() {
     let enough = TokenAmount::from(1_010_001_u32);
     assert_eq!(check_arrival(&pool.ledger, &stake(2, enough, fee)), Ok(()));
 }
+
+/// C20 of the review (2026-11-29): a stake's move fee goes onto the Base fee line only as far
+/// as the free USDC carries it, so the lines never pass the balance and latch a shortfall.
+/// Before, the whole fee was booked while free floored at zero.
+#[test]
+fn a_stakes_move_fee_is_booked_only_as_far_as_free_carries_it() {
+    let mut pool = funded(usdc(1_000));
+    let owner = PoolAccount::Icp(recipient(2));
+    let r#ref = register(&mut pool, stake(2, usdc(100), usdc(1)));
+    pool.step(PoolStep::Arrived {
+        r#ref,
+        credit: credit(1),
+        amount: usdc(100),
+        block: BlockNumber::new(10),
+    })
+    .unwrap();
+    // free spent down below the fee meanwhile
+    pool.ledger.pockets.base.free = TokenAmount::from(400_000_u32);
+    let lines_before = pool.ledger.lines().fees_base;
+    let shares = pool.ledger.mint_now(usdc(99)).unwrap();
+    pool.step(PoolStep::Minted {
+        r#ref,
+        owner,
+        shares,
+    })
+    .unwrap();
+    assert_eq!(pool.ledger.pockets.base.free, TokenAmount::ZERO);
+    assert_eq!(
+        pool.ledger.lines().fees_base,
+        lines_before.checked_add(TokenAmount::from(400_000_u32)).unwrap()
+    );
+}

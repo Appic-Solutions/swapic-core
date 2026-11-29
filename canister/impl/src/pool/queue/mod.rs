@@ -551,6 +551,43 @@ pub fn pick(clock: impl Fn() -> Timestamp + Copy, start: &mut impl FnMut(Job) ->
     acted
 }
 
+/// Whether a payout at `status` with `legs` is swapping past its first sale's start: what a
+/// failed drive of it counts toward a human's stop.
+pub(crate) fn sale_unknown(
+    status: &types::pool::PayoutStatus,
+    legs: Option<&types::pool::PayoutProgress>,
+) -> bool {
+    *status == types::pool::PayoutStatus::Swapping && legs.is_some_and(|legs| legs.swap.begun)
+}
+
+/// One more failed drive of payout `id`: at [`types::pool::MAX_PAYOUT_ATTEMPTS`] in a row, its
+/// stop for a human (the count dropped with it), else none.
+pub(crate) fn stop_at_limit(id: u64, why: &str) -> Option<PoolStep> {
+    let attempts = types::pool::MAX_PAYOUT_ATTEMPTS;
+    if failed_again(id, true) < attempts {
+        return None;
+    }
+    failed_again(id, false);
+    Some(PoolStep::PayoutStopped {
+        id,
+        why: format!("ALERT: its drive failed {attempts} times in a row: {why}"),
+    })
+}
+
+/// Payout `id`'s failed drives in a row, one more when `failed`, else none again: how many
+/// now.
+fn failed_again(id: u64, failed: bool) -> u32 {
+    crate::storage::timer_state::update(|state| {
+        let failures = state.payout_failures.get_or_insert_with(Default::default);
+        if !failed {
+            return (0, failures.remove(&id).is_some());
+        }
+        let count = failures.entry(id).or_insert(0);
+        *count = count.saturating_add(1);
+        (*count, true)
+    })
+}
+
 /// Runs one picked step, the payout held for it: answers how many it acted on.
 pub async fn run(
     ledgers: &(impl Ledgers + PlanReads + CkCalls),
@@ -571,6 +608,7 @@ pub async fn run(
         Next::Wait | Next::Relist | Next::Stop(_) => {}
         Next::Drive => match icp_swap::drive(ledgers, id, clock, guard).await {
             Ok(fitted) => {
+                failed_again(id, false);
                 acted += 1;
                 // a planned swap whose amount this drive learnt: its plan, fitted
                 if let Some(fitted) = fitted {
@@ -579,6 +617,22 @@ pub async fn run(
             }
             Err(Stop::Retry(why)) | Err(Stop::Append(why)) => {
                 log(&format!("the pool payout {id} waits: {why}"))
+            }
+            // once its first sale began, every failure is counted: at the attempts a deposit's
+            // payout has, it stops for a human, never failing every pass for good (the pool it
+            // holds stays held: nothing is guessed): a sale of unknown outcome, a second leg or
+            // a way back a pool keeps refusing, a fee not read. Before its first sale (a pool
+            // refusing its quote, undone when too late to sell) or once it left Swapping,
+            // nothing is counted and the count is dropped
+            Err(Stop::Failed(why)) => {
+                log(&format!("the pool payout {id} failed: {why}"));
+                let unknown = pool_store::payout(id)
+                    .is_some_and(|payout| sale_unknown(&payout.status, payout.legs.as_ref()));
+                if !unknown {
+                    failed_again(id, false);
+                } else if let Some(stopped) = stop_at_limit(id, &why) {
+                    acted += usize::from(record(stopped, clock()));
+                }
             }
             Err(stop) => log(&format!("the pool payout {id} stopped: {stop:?}")),
         },

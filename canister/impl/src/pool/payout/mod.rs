@@ -716,7 +716,8 @@ impl From<crate::storage::events::AppendError> for Stop {
 /// refusal, and an outcome the ledger can no longer tell, count toward the stop.
 pub(crate) fn call_stop(what: &str, error: CallError) -> Stop {
     match error {
-        CallError::Unknown(_) => Stop::Retry(format!("{what}: {error}")),
+        // asked again as it is; one never sent moved nothing
+        CallError::Unknown(_) | CallError::NotSent(_) => Stop::Retry(format!("{what}: {error}")),
         CallError::Refused(_) | CallError::Expired(_) => Stop::Failed(format!("{what}: {error}")),
     }
 }
@@ -1127,8 +1128,11 @@ async fn send_out(
                 })?;
             }
             // a refusal counts whatever its line does: one not recorded leaves the transfer
-            // asked, which only blocks a refund (the safe way)
-            if matches!(error, CallError::Refused(_)) {
+            // asked, which only blocks a refund (the safe way). One never sent is noted the
+            // same (it cannot have landed, on any ledger) and asked again, uncounted, unless it
+            // can never be sent (no such ledger): counted then, so it reaches a human with the
+            // payout's attempts (a frozen ledger's payout is alerted late by the watcher)
+            if matches!(error, CallError::Refused(_) | CallError::NotSent(_)) {
                 if let Err(refused) =
                     pool_store::record_at(PoolStep::TransferRefused { r#ref: payout.id }, clock())
                 {
@@ -1136,6 +1140,11 @@ async fn send_out(
                         "the pool payout {}'s refused transfer was not noted: {refused}",
                         payout.id
                     ));
+                }
+            }
+            if let CallError::NotSent(why) = &error {
+                if crate::ic::never_sendable(why) {
+                    return Err(Stop::Failed(format!("{what} can never be sent: {why}")));
                 }
             }
             Err(call_stop(what, error))
@@ -1440,6 +1449,11 @@ async fn via_icp(
                 via.pool
             )));
         }
+        // never at any price: the way back gives at least what the inbound way back does of
+        // what the first leg sold (a thin or pushed hub pool is never sold into at 1)
+        let sold = progress.swap.amount_in.unwrap_or(via.swap_in);
+        let least_back = super::icp_swap::way_back_least(sold)
+            .ok_or_else(|| Stop::Failed("the ckUSDC sold overflows".to_string()))?;
         let spec = LegSpec {
             id: payout.id,
             leg: Some(LEG_BACK),
@@ -1447,7 +1461,7 @@ async fn via_icp(
             token_in: via.icp,
             token_out: via.ckusdc,
             amount_in: amount_back,
-            least: TokenAmount::ONE,
+            least: least_back,
             fee_in: fee_icp,
             fee_out: via.fee_ck,
             pays_out: false,
@@ -1459,6 +1473,20 @@ async fn via_icp(
         }
         match legs::run(ledgers, spec, back, clock, guard).await? {
             LegEnd::Out(_) => {}
+            // once more on the next drive, then a human
+            LegEnd::Short(quoted) if back.declined == 0 => {
+                record(
+                    PoolStep::SwapDeclined {
+                        r#ref: payout.id,
+                        why: format!(
+                            "the way back quotes {quoted}, below the {least_back} it must give"
+                        ),
+                        leg: Some(LEG_BACK),
+                    },
+                    clock(),
+                )?;
+                return Err(Stop::Later);
+            }
             LegEnd::Short(_) | LegEnd::NoPair | LegEnd::NotDone(_) => return Err(Stop::Failed(
                 "ALERT: the ICP could not be swapped back to ckUSDC; the payout waits for a human"
                     .to_string(),
@@ -1650,6 +1678,26 @@ async fn swap_leg(
                 clock(),
             )?;
             Ok((out, send))
+        }
+        // a swap never sent never reached the pool: undone at no cost at once, with no read
+        // of the pool (which a canister that cannot send now would fail too, and leave the
+        // begun leg unknown on the next pass)
+        Err(CallError::NotSent(why)) => {
+            record(
+                PoolStep::SwapUndone {
+                    r#ref: payout.id,
+                    cost: TokenAmount::ZERO,
+                    withdrawn: TokenAmount::ZERO,
+                    leg: None,
+                },
+                clock(),
+            )?;
+            fall_back(
+                payout,
+                leg,
+                format!("the swap was never sent: {why}"),
+                clock(),
+            )
         }
         // the read just made, not the payout as it was before `SwapBegun`
         Err(CallError::Refused(why)) => {

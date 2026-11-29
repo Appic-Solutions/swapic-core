@@ -180,6 +180,8 @@ struct FakeBase {
     failing: Vec<(TxHash, PoolError)>,
     transfer_reads: Cell<usize>,
     receipts: std::cell::RefCell<Vec<TxHash>>,
+    /// The block each receipt read was given, in order.
+    blocks: std::cell::RefCell<Vec<Option<BlockNumber>>>,
     /// Receipts that carry more than a transfer of nothing to the canister.
     carrying: Vec<Receipt>,
     /// What the destination Portal answers of an intent's fill.
@@ -238,8 +240,13 @@ impl BaseReads for FakeBase {
         }
     }
 
-    async fn receipt(&self, tx: TxHash) -> Result<Receipt, PoolError> {
+    async fn receipt(
+        &self,
+        tx: TxHash,
+        block: Option<BlockNumber>,
+    ) -> Result<Receipt, PoolError> {
         self.receipts.borrow_mut().push(tx);
+        self.blocks.borrow_mut().push(block);
         if let Some((_, error)) = self.failing.iter().find(|(failing, _)| *failing == tx) {
             return Err(error.clone());
         }
@@ -788,12 +795,15 @@ fn an_across_refund_waiting_for_its_fill_read_is_kept_aside_and_the_read_moves_o
             Some(vec![tx])
         );
         assert_eq!(payout(id).unwrap().reclaim, None, "nothing credited yet");
-        // read again while the payout still waits: kept aside
+        // read again while the payout still waits: kept aside, and read with the block it was
+        // logged in (K10 of the final review: a receipt too large to read whole is read from
+        // that block's logs again, never let go)
         block_on(backup(&base, &chain, now)).unwrap();
         assert_eq!(
             crate::storage::timer_state::get().across_refunds_waiting,
             Some(vec![tx])
         );
+        assert_eq!(base.blocks.borrow().last(), Some(&Some(BlockNumber::new(150))));
         // the payout reads unfilled: the next pass credits the refund kept aside, once
         record_at(
             PoolStep::PayoutUnfilled {
@@ -807,5 +817,26 @@ fn an_across_refund_waiting_for_its_fill_read_is_kept_aside_and_the_read_moves_o
         assert!(third.receipts >= 1, "the refund is read again");
         assert_eq!(payout(id).unwrap().reclaim, Some(Reclaim::Credited));
         assert_eq!(crate::storage::timer_state::get().across_refunds_waiting, None);
+        assert_eq!(crate::storage::timer_state::get().across_refund_blocks, None);
+    });
+}
+
+/// The canister's read of Base reads each receipt knowing the block its transfer was logged
+/// in, so a receipt too large to read whole is rebuilt from that block's logs
+/// (`arrival::read_base_at`), never passed over for good.
+#[test]
+fn each_receipt_is_read_with_the_block_its_transfer_was_logged_in() {
+    on_fresh_memory(|| {
+        crate::storage::init();
+        let base = FakeBase {
+            logs: vec![transfer(1, 150, 0, 5_000_000), transfer(2, 151, 3, 5_000_000)],
+            ..FakeBase::default()
+        };
+        let report = pass(&base);
+        assert_eq!(report.receipts, 2);
+        assert_eq!(
+            *base.blocks.borrow(),
+            vec![Some(BlockNumber::new(150)), Some(BlockNumber::new(151))]
+        );
     });
 }

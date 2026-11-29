@@ -78,7 +78,11 @@ pub fn require_running() -> Result<(), PoolError> {
 /// Whether the pool may move money now: the books' guard (fail closed: a halt, no pool
 /// chain, a controller's pause, a latched shortfall, stale books), and settings present.
 pub fn pool_closed() -> Option<String> {
-    let now = now();
+    pool_closed_at(now())
+}
+
+/// [`pool_closed`] at `now`.
+pub fn pool_closed_at(now: Timestamp) -> Option<String> {
     let reads = crate::storage::timer_state::get();
     config::with(|config| {
         read_state(|state| {

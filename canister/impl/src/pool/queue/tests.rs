@@ -1776,3 +1776,62 @@ fn the_across_stops_read_as_plain_sentences() {
         assert!(why.starts_with("ALERT: ") && why.ends_with("for a human"), "{why}");
     }
 }
+
+/// An ICP swap whose drive fails every pass (a begun sale whose outcome is unknown, say) stops
+/// for a human at a deposit's payout's attempts, with an alert, instead of failing for good;
+/// a drive that goes through starts the count again. Before, nothing counted, and the payout
+/// stayed Swapping for good.
+#[test]
+fn a_drive_failing_every_pass_stops_for_a_human_at_the_attempts() {
+    on_fresh_memory(|| {
+        crate::storage::init();
+        let attempts = types::pool::MAX_PAYOUT_ATTEMPTS;
+        for _ in 1..attempts {
+            assert_eq!(stop_at_limit(7, "the ICPSwap swap's outcome is unknown"), None);
+        }
+        let stopped = stop_at_limit(7, "the ICPSwap swap's outcome is unknown");
+        assert!(matches!(
+            stopped,
+            Some(PoolStep::PayoutStopped { id: 7, ref why }) if why.starts_with("ALERT")
+        ));
+        // counted afresh after the stop, and after a drive that went through
+        assert_eq!(stop_at_limit(7, "again"), None);
+        failed_again(7, false);
+        for _ in 1..attempts {
+            assert_eq!(stop_at_limit(7, "again"), None);
+        }
+        assert!(crate::storage::timer_state::get()
+            .payout_failures
+            .is_some_and(|failures| failures.get(&7) == Some(&(attempts - 1))));
+    });
+}
+
+/// K4 of the final review and Y3 of the xhigh one (2026-11-29): once a payout's first sale
+/// began, every failed drive counts toward a human's stop (a sale of unknown outcome, a second
+/// leg or a way back a pool keeps refusing); before it (a pool refusing its quote, undone when
+/// too late to sell) or once the payout left Swapping, nothing counts.
+#[test]
+fn only_a_payout_past_its_first_sales_start_counts_toward_a_stop() {
+    use types::pool::{PayoutProgress, PayoutStatus, SwapLeg};
+    let begun = SwapLeg {
+        begun: true,
+        ..SwapLeg::default()
+    };
+    let legs = |swap: SwapLeg| PayoutProgress {
+        swap,
+        ..PayoutProgress::default()
+    };
+    assert!(sale_unknown(&PayoutStatus::Swapping, Some(&legs(begun))));
+    // the first sale done, its second leg refused every pass: counted
+    let sold = SwapLeg {
+        out: Some(usdc(1)),
+        ..begun
+    };
+    assert!(sale_unknown(&PayoutStatus::Swapping, Some(&legs(sold))));
+    assert!(!sale_unknown(&PayoutStatus::Swapping, Some(&legs(SwapLeg::default()))));
+    assert!(!sale_unknown(&PayoutStatus::Swapping, None));
+    assert!(!sale_unknown(
+        &PayoutStatus::Undoing("refunded".to_string()),
+        Some(&legs(begun))
+    ));
+}

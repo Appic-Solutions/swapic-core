@@ -1686,6 +1686,7 @@ fn a_pool_arrivals_receipt_is_read_by_every_node() {
             base_tx: vec![0xab; 32],
             src_chain: BASE,
             src_tx: vec![],
+            base_block: None,
             // an EVM stake's memo, version 1: kind 1, its salt, a least of zero, the owner
             // 0x11..11, a move fee of zero
             memo: Some(
@@ -2070,6 +2071,9 @@ fn a_held_deposit_whose_transfer_landed_is_marked_paid_once() {
             candid::encode_args((r#ref.into_bytes().to_vec(), resolution)).unwrap(),
         )
     };
+    // a refund's gas is read before anything is checked, so the reading is fresh: the
+    // refusal is the transfer asked, not a gas read
+    world.push_reading();
     assert!(matches!(
         resolve(world.admin, DepositResolution::Refund),
         Err(PoolError::NotAllowed(_))
@@ -2485,6 +2489,7 @@ fn audit_c16_strangers_do_not_block_a_controllers_report() {
             src_chain: BASE,
             src_tx: vec![],
             memo,
+            base_block: None,
         })
         .unwrap()
     };
@@ -2699,6 +2704,7 @@ fn a_report_with_terms_while_the_pool_is_closed_reads_nothing() {
             src_chain: BASE,
             src_tx: vec![],
             memo: Some(memo),
+            base_block: None,
         })
         .unwrap(),
     );
@@ -3239,6 +3245,7 @@ fn an_across_payout_read_unfilled_waits_and_the_user_is_paid_back_only_after_acr
                 src_chain: BASE,
                 src_tx: vec![],
                 memo: None,
+                base_block: None,
             })
             .unwrap(),
         )

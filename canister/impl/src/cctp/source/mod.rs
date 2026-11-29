@@ -37,6 +37,9 @@ pub fn proves(
     if !receipt.success {
         return Err(FinishError::Source("reverted"));
     }
+    // a fee step of at least one unit always: a zero row in the config would otherwise
+    // finish a burn whose order paid the canister nothing
+    let needed = needed.max(TokenAmount::from(1_u8));
     let starts: Vec<u64> = receipt
         .logs
         .iter()
@@ -114,10 +117,30 @@ pub fn charged_action(envelope: &types::swapic::Envelope) -> types::config::GasA
     }
 }
 
+/// The most a source receipt is read at when the first read's cap is too small: the pool's
+/// receipt reads' cap. An order selling through several pools before its burn has a receipt
+/// past the 32 KiB its own burns need (about 33 KB through four KyberSwap pools).
+pub const LARGE_SOURCE_RECEIPT_BYTES: u64 = 512 * 1024;
+
+/// `ask` at the receipt cap the canister's own transactions need, and once more at
+/// [`LARGE_SOURCE_RECEIPT_BYTES`] when that answers too large: a large receipt never grows
+/// smaller, so without the larger read its arrival is never finished, and every ask again is
+/// one more outcall. Most sources answer in the first read.
+async fn growing<T, F, Fut>(mut ask: F) -> Result<T, rpc::RpcError>
+where
+    F: FnMut(u64) -> Fut,
+    Fut: std::future::Future<Output = Result<T, rpc::RpcError>>,
+{
+    match ask(crate::tx::MAX_RECEIPT_BYTES_PER_ITEM).await {
+        Err(rpc::RpcError::AnswerTooLarge { .. }) => ask(LARGE_SOURCE_RECEIPT_BYTES).await,
+        answered => answered,
+    }
+}
+
 /// The receipt of `tx` on `chain`, from one node: what [`proves`] reads.
 pub async fn read(chain: ChainId, tx: TxHash) -> Result<Receipt, String> {
     let calls = [("eth_getTransactionReceipt", json!([hex0x(tx.as_ref())]))];
-    let receipt = rpc::rpc_batch_each(chain, &calls, crate::tx::MAX_RECEIPT_BYTES_PER_ITEM)
+    let receipt = growing(|cap| rpc::rpc_batch_each(chain, &calls, cap))
         .await
         // the kind only: an outcall's text can carry the provider's url and key
         .map_err(|error| format!("the source transaction's read: {:?}", error.kind()))?

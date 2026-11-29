@@ -243,40 +243,55 @@ pub enum RunnerTransfer {
     },
 }
 
-/// The Runner's USDC transfers to the canister in `logs`, each classified, in log order.
+/// The Runner's USDC transfers to the canister in `logs`, each classified, in log order. A
+/// `PaidOut` explains the nearest transfer of its value before it not explained yet: the Runner
+/// logs a payout's transfer and then its `PaidOut`, with no transfer between. Any transfer
+/// explained by none is a fee step. So in a transaction that runs several orders (a bundle), a
+/// later order's payout never takes an earlier order's fee step of the same value, which would
+/// leave that order's burn with no fee and its arrival never finished.
 pub fn runner_transfers(
     logs: &[Log],
     usdc: EvmAddress,
     runner: EvmAddress,
     canister: EvmAddress,
 ) -> Vec<RunnerTransfer> {
-    let mut payouts: Vec<([u8; 32], TokenAmount)> = logs
+    let transfers: Vec<(u64, TokenAmount)> = logs
         .iter()
-        .filter(|log| log.is(runner, topics::paid_out()))
-        .filter(|log| log.topics.len() == 3 && log.topics[2] == canister.to_word())
-        .filter(|log| log.data.len() == 64 && log.data[..32] == usdc.to_word())
-        .map(|log| {
-            let amount: [u8; 32] = log.data[32..].try_into().expect("BUG: 64 bytes");
-            (log.topics[1], TokenAmount::from_be_bytes(amount))
-        })
-        .collect();
-    logs.iter()
         .filter(|log| log.is(usdc, topics::transfer()) && log.topics.len() == 3)
         .filter(|log| log.topics[1] == runner.to_word() && log.topics[2] == canister.to_word())
         .filter_map(|log| {
             let value: [u8; 32] = log.data.as_slice().try_into().ok()?;
             Some((log.index, TokenAmount::from_be_bytes(value)))
         })
-        .map(
-            |(index, amount)| match payouts.iter().position(|(_, paid)| *paid == amount) {
-                Some(at) => RunnerTransfer::Payout {
-                    index,
-                    id: payouts.remove(at).0,
-                    amount,
-                },
-                None => RunnerTransfer::Fee { index, amount },
-            },
-        )
+        .collect();
+    let mut explained: Vec<Option<[u8; 32]>> = vec![None; transfers.len()];
+    let payouts = logs
+        .iter()
+        .filter(|log| log.is(runner, topics::paid_out()))
+        .filter(|log| log.topics.len() == 3 && log.topics[2] == canister.to_word())
+        .filter(|log| log.data.len() == 64 && log.data[..32] == usdc.to_word());
+    for log in payouts {
+        let amount: [u8; 32] = log.data[32..].try_into().expect("BUG: 64 bytes");
+        let amount = TokenAmount::from_be_bytes(amount);
+        let nearest = transfers
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(at, (index, value))| {
+                *index < log.index && *value == amount && explained[*at].is_none()
+            })
+            .map(|(at, _)| at);
+        if let Some(at) = nearest {
+            explained[at] = Some(log.topics[1]);
+        }
+    }
+    transfers
+        .into_iter()
+        .zip(explained)
+        .map(|((index, amount), id)| match id {
+            Some(id) => RunnerTransfer::Payout { index, id, amount },
+            None => RunnerTransfer::Fee { index, amount },
+        })
         .collect()
 }
 
@@ -429,18 +444,19 @@ impl NoArrival {
     }
 }
 
-/// Whether the receipt holds a transfer only an Eco proof can explain, which needs the
-/// source transaction read.
+/// Whether the receipt holds a transfer only a proof on its source chain can explain (an Across
+/// fill, an Eco fill), which needs the source transaction read.
 pub fn needs_source(base: &Receipt, chain: &PoolChain) -> bool {
-    // an Across fill to the canister is proven on its deposit's own chain
+    // an Across fill to the canister is proven on its deposit's own chain: only a transfer
+    // a fill pays, never one beside a stranger's fill in the same multicall (a refund leaf the
+    // SpokePool executes after another's slow fill is proven here, and was skipped for good)
     let across_fill = chain.across.as_ref().is_some_and(|across| {
-        base.logs
-            .iter()
-            .any(|log| log.is(across.spoke_pool, types::swapic::across::topics::filled_relay()))
-            && base
-                .transfers_to(chain)
-                .iter()
-                .any(|(_, from, _)| *from != chain.runner && *from != EvmAddress::ZERO)
+        base.transfers_to(chain).iter().any(|(log, from, value)| {
+            matches!(
+                crate::pool::across::explain(&base.logs, log.index, *from, *value, across, &mut Vec::new()),
+                crate::pool::across::Explained::Fill(_)
+            )
+        })
     });
     if across_fill {
         return true;
@@ -811,6 +827,12 @@ fn screened(
 ) -> Option<&'static str> {
     if payer.is_some_and(|payer| sanctioned(&Address::from(payer))) {
         return Some("the payer is sanctioned");
+    }
+    // anyone can spend from the anonymous principal's accounts, and its shares can never be
+    // withdrawn: held with its payer for a refund, as every ICP door refuses it (audit C4)
+    if matches!(kind.owner(), PoolAccount::Icp(account) if account.owner == candid::Principal::anonymous())
+    {
+        return Some("the owner is the anonymous principal, which anyone can spend from");
     }
     let owner = match kind.owner() {
         PoolAccount::Evm(address) => Some(Address::from(address)),
@@ -1395,26 +1417,198 @@ pub fn based(
 /// receipt ([`HEADER_BEHIND`] below it); the depth is counted from that agreed block
 /// ([`based`]).
 pub async fn read_base(chain: &PoolChain, tx: TxHash) -> Result<Receipt, PoolError> {
+    read_base_at(chain, tx, None).await
+}
+
+/// [`read_base`], `tx` known to be in `block`: a receipt larger than the read (a transaction
+/// that also emits thousands of logs, which anyone may send for cents, receiving a CCTP
+/// message to the canister first or filling an Across deposit to it) is rebuilt from the
+/// block's logs of the emitters a proof reads ([`receipt_from_logs`]). Before, such an
+/// arrival could never be read, and its money sat at the canister unbooked.
+pub async fn read_base_at(
+    chain: &PoolChain,
+    tx: TxHash,
+    block: Option<BlockNumber>,
+) -> Result<Receipt, PoolError> {
     let head = rpc::head(chain.chain)
         .await
         .map_err(|failure| PoolError::Unavailable(format!("the head: {failure:?}")))?;
     let named = named_block(head);
+    let header = (
+        "eth_getBlockByNumber",
+        json!([format!("0x{:x}", named.get()), false]),
+        Keep::Header,
+    );
     let calls = [
         (
             "eth_getTransactionReceipt",
             json!([hex0x(tx.as_ref())]),
             Keep::Receipt,
         ),
-        (
-            "eth_getBlockByNumber",
-            json!([format!("0x{:x}", named.get()), false]),
-            Keep::Header,
-        ),
+        header.clone(),
     ];
-    let answers = rpc::rpc_batch_agreed(chain.chain, &calls, MAX_RECEIPT_BYTES)
-        .await
-        .map_err(unavailable)?;
-    based(tx, head, answers, chain)
+    match rpc::rpc_batch_agreed(chain.chain, &calls, MAX_RECEIPT_BYTES).await {
+        Ok(answers) => based(tx, head, answers, chain),
+        Err(RpcError::AnswerTooLarge { cap }) => {
+            let Some(block) = block else {
+                return Err(unavailable(RpcError::AnswerTooLarge { cap }));
+            };
+            // the cap applies to the raw answer, before the transform keeps the header: a
+            // block's, its transaction hashes with it
+            let mut header_answer =
+                rpc::rpc_batch_agreed(chain.chain, &[header], rpc::MAX_BLOCK_ANSWER_BYTES)
+                    .await
+                    .map_err(unavailable)?;
+            let header = header_answer
+                .pop()
+                .ok_or_else(|| PoolError::Unavailable("no head answer".to_string()))?
+                .map_err(unavailable)?;
+            // each page its own agreed outcall at the IC's own cap, so a griefer must bloat one
+            // page past 2 MB (zero-value transfers to the canister, orders with long memos),
+            // not the whole receipt past 512 KiB
+            // every page read whole, or no proof: a receipt judged without a page it needs
+            // records a wrong outcome for good (before, a page too large was left out)
+            let mut pages = Vec::new();
+            for filter in proof_log_filters(chain, block) {
+                let calls = [("eth_getLogs", json!([filter]), Keep::Whole)];
+                let mut answers = rpc::rpc_batch_agreed(chain.chain, &calls, MAX_LOG_PAGE_BYTES)
+                    .await
+                    .map_err(|error| match error {
+                        RpcError::AnswerTooLarge { cap } => PoolError::BadArrival(format!(
+                            "a log page of block {block} is larger than the {cap} bytes the IC \
+                             answers: held for a human"
+                        )),
+                        error => unavailable(error),
+                    })?;
+                pages.push(
+                    answers
+                        .pop()
+                        .ok_or_else(|| PoolError::Unavailable("no log answer".to_string()))?
+                        .map_err(unavailable)?,
+                );
+            }
+            based_on_logs(tx, block, head, &pages, &header, chain)
+        }
+        Err(error) => Err(unavailable(error)),
+    }
+}
+
+/// The most one page of a receipt rebuilt from its block's logs may be: the IC's own cap on an
+/// outcall's answer.
+const MAX_LOG_PAGE_BYTES: u64 = 2_000_000;
+
+/// The `eth_getLogs` filters of `block` that hold every log a pool arrival's proof reads on
+/// the pool chain, each read in its own outcall at the IC's own cap: the
+/// USDC transfers to the canister minted (CCTP), from the Runner, from the SpokePool, and from
+/// anyone (a relayer's fill, a solver's); and the logs of CCTP's MessageTransmitter, the
+/// Runner, Swapic, Eco's Portal and Across's SpokePool, each its own.
+pub fn proof_log_filters(chain: &PoolChain, block: BlockNumber) -> Vec<Value> {
+    let at = format!("0x{:x}", block.get());
+    let to_canister = |from: Option<EvmAddress>| {
+        json!({
+            "address": chain.usdc.to_string(),
+            "topics": [
+                hex0x(&topics::transfer()),
+                from.map(|from| hex0x(&from.to_word())),
+                hex0x(&chain.canister.to_word()),
+            ],
+            "fromBlock": at,
+            "toBlock": at,
+        })
+    };
+    let logs_of = |emitter: EvmAddress| {
+        json!({
+            "address": emitter.to_string(),
+            "fromBlock": at,
+            "toBlock": at,
+        })
+    };
+    let spoke_pool = chain.across.as_ref().map(|across| across.spoke_pool);
+    let mut filters = vec![
+        to_canister(Some(EvmAddress::ZERO)),
+        to_canister(Some(chain.runner)),
+    ];
+    filters.extend(spoke_pool.map(|spoke| to_canister(Some(spoke))));
+    filters.push(to_canister(None));
+    filters.extend([chain.transmitter, chain.runner, chain.swapic].map(logs_of));
+    filters.extend(chain.eco_portal.map(logs_of));
+    filters.extend(spoke_pool.map(logs_of));
+    filters
+}
+
+/// `tx`'s receipt in `block` as far as a proof reads it, from the agreed `eth_getLogs`
+/// answers of [`proof_log_filters`], pure: its logs among them (any a reorg removed left out),
+/// in their order, and a success, since a transaction that reverted leaves no log at all.
+/// None of its logs there: not this block's, or it moved nothing a proof reads.
+pub fn receipt_from_logs(
+    tx: TxHash,
+    block: BlockNumber,
+    answers: &[Value],
+) -> Result<Receipt, PoolError> {
+    let tx_text = hex0x(tx.as_ref());
+    let mut logs = Vec::new();
+    for answer in answers {
+        let page = answer
+            .as_array()
+            .ok_or_else(|| PoolError::Unavailable("a log answer is not a list".to_string()))?;
+        for log in page {
+            let ours = log
+                .get("transactionHash")
+                .and_then(Value::as_str)
+                .is_some_and(|hash| hash.eq_ignore_ascii_case(&tx_text));
+            let removed = log.get("removed").and_then(Value::as_bool) == Some(true);
+            let in_block = log
+                .get("blockNumber")
+                .and_then(Value::as_str)
+                .and_then(parse_block_number)
+                == Some(block);
+            if ours && !removed && in_block {
+                logs.push(Log::parse(log, None).ok_or_else(|| {
+                    PoolError::BadArrival("a log of the transaction does not read".to_string())
+                })?);
+            }
+        }
+    }
+    if logs.is_empty() {
+        return Err(PoolError::BadArrival(format!(
+            "the transaction left no log a proof reads in block {block}"
+        )));
+    }
+    logs.sort_by_key(|log| log.index);
+    logs.dedup_by_key(|log| log.index);
+    Ok(Receipt {
+        tx,
+        block,
+        success: true,
+        logs,
+    })
+}
+
+/// [`based`] on the agreed `pages` of [`proof_log_filters`] and the agreed `header` of the
+/// block named from `head`: the receipt they rebuild, its depth counted from that agreed block.
+pub fn based_on_logs(
+    tx: TxHash,
+    block: BlockNumber,
+    head: BlockNumber,
+    pages: &[Value],
+    header: &Value,
+    chain: &PoolChain,
+) -> Result<Receipt, PoolError> {
+    let named = named_block(head);
+    if crate::agreed::Header::parse(header).map(|header| header.number) != Some(named) {
+        return Err(PoolError::Unavailable(
+            "the head is not a block every node sees yet".to_string(),
+        ));
+    }
+    let receipt = receipt_from_logs(tx, block, pages)?;
+    let largest = receipt
+        .transfers_to(chain)
+        .into_iter()
+        .map(|(_, _, amount)| amount)
+        .max()
+        .unwrap_or(TokenAmount::ZERO);
+    deep_enough(receipt.block, named, chain.chain, largest)?;
+    Ok(receipt)
 }
 
 /// What the agreed `answers` (a receipt of `tx` and the header of the block named from `head`)
@@ -1671,10 +1865,11 @@ pub async fn prove_refunds(
 /// transfer to the canister in it, recording nothing: what a move's arrival reads.
 pub async fn read_found(
     base_tx: TxHash,
+    block: Option<BlockNumber>,
     source: Option<(ChainId, TxHash)>,
 ) -> Result<Vec<Found>, PoolError> {
     let chain = pool_chain().await?;
-    let base = read_base(&chain, base_tx).await?;
+    let base = read_base_at(&chain, base_tx, block).await?;
     found_in(&chain, &base, source).await
 }
 
@@ -1717,10 +1912,11 @@ async fn found_in(
 /// transfer to the canister in it, and records them on `given`'s terms.
 pub async fn read_and_record(
     base_tx: TxHash,
+    block: Option<BlockNumber>,
     source: Option<(ChainId, TxHash)>,
     given: &Given,
 ) -> Result<Recorded, PoolError> {
-    let found = read_found(base_tx, source).await?;
+    let found = read_found(base_tx, block, source).await?;
     // after the last read: the credited set, the pool's guard and the append are in this
     // one message
     pool::require_running()?;
@@ -1775,6 +1971,9 @@ pub async fn note(arrival: PoolArrival) -> Result<PoolArrivalOutcome, PoolError>
         )));
     }
     let src_chain = ChainId::new(arrival.src_chain);
+    // the reporter's word for where `base_tx` is: read only when its receipt is too large,
+    // and only its logs of that block prove anything
+    let block = arrival.base_block.map(BlockNumber::new);
     let handed = arrival.memo.is_some();
     // every check that needs no outcall comes first, the memo's decoding among them
     let given = arrival
@@ -1798,9 +1997,9 @@ pub async fn note(arrival: PoolArrival) -> Result<PoolArrivalOutcome, PoolError>
         .is_some_and(|given| awaits_terms(base_tx, given.r#ref, now));
     pool::report_guard::admit(base_tx, now, awaited)?;
     let recorded = match given {
-        Some(given) => read_and_record(base_tx, source, &given).await?,
+        Some(given) => read_and_record(base_tx, block, source, &given).await?,
         // no memo handed over: the chain's own, or the transfer awaits its terms
-        None => read_memo_and_record(base_tx, source, src_chain).await?,
+        None => read_memo_and_record(base_tx, block, source, src_chain).await?,
     };
     let credited = recorded
         .mine

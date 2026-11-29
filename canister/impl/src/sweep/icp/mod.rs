@@ -88,6 +88,12 @@ pub async fn sweep(args: SweepIcpArgs) -> Result<SweepIcpOk, SweepError> {
     // from here to the line no await: what is checked is what the line is written on
     require_not_halted().map_err(SweepError::Guard)?;
     let (id, from_pool_fees) = read_state(|state| -> Result<_, SweepError> {
+        if let Some(earlier) = pending(&timer_state::get().icp_sweeps, asset) {
+            return Err(SweepError::Busy(format!(
+                "sweep {earlier}'s transfer of this asset was never answered: it is asked \
+                 again first"
+            )));
+        }
         if let Some(why) = super::busy(state, asset) {
             return Err(SweepError::Busy(why));
         }
@@ -124,7 +130,7 @@ pub async fn sweep(args: SweepIcpArgs) -> Result<SweepIcpOk, SweepError> {
         state.icp_sweeps.insert(id, ask);
         ((), true)
     });
-    let block = transfer(id, ask, ledger).await?;
+    let block = transfer(id, ask, ledger, Ask::First).await?;
     Ok(SweepIcpOk {
         id,
         block: Nat::from(block),
@@ -134,7 +140,12 @@ pub async fn sweep(args: SweepIcpArgs) -> Result<SweepIcpOk, SweepError> {
 /// Asks sweep `id`'s transfer of `ledger`: its block once landed (a duplicate's included); a
 /// refusal takes the sweep back; a lost answer keeps it to be asked again; an answer the
 /// ledger can no longer deduplicate stops the asking, for a human to look up by its memo.
-async fn transfer(id: u64, ask: IcpSweepAsk, ledger: Principal) -> Result<u64, SweepError> {
+async fn transfer(
+    id: u64,
+    ask: IcpSweepAsk,
+    ledger: Principal,
+    which: Ask,
+) -> Result<u64, SweepError> {
     let to = Account {
         owner: ask.to.owner,
         subaccount: ask.to.subaccount.map(|bytes| bytes.to_vec()),
@@ -155,7 +166,19 @@ async fn transfer(id: u64, ask: IcpSweepAsk, ledger: Principal) -> Result<u64, S
             done();
             Ok(block)
         }
-        Err(CallError::Refused(why)) => {
+        // refused, or the first ask never sent: nothing moved, and nothing is asked again by
+        // itself. A re-ask never sent says nothing of the first one, which may have landed:
+        // kept, and asked again (before, it was taken back, and the swept fees booked twice)
+        Err(error @ (CallError::Refused(_) | CallError::NotSent(_))) => {
+            let back = taken_back_on(&error, which);
+            let (CallError::Refused(why) | CallError::NotSent(why)) = error else {
+                unreachable!("matched above")
+            };
+            if !back {
+                return Err(SweepError::Unavailable(format!(
+                    "{why}; the canister asks again with the same transfer"
+                )));
+            }
             done();
             super::evm::taken_back(id, &why, Timestamp::from_nanos(ic_cdk::api::time()));
             Err(SweepError::Ledger(why))
@@ -174,14 +197,74 @@ async fn transfer(id: u64, ask: IcpSweepAsk, ledger: Principal) -> Result<u64, S
     }
 }
 
-/// The hourly pass's retry of every ICP sweep whose answer was lost.
+/// Which ask of a sweep's transfer a call is: its first, or the hourly one after a lost answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ask {
+    First,
+    Again,
+}
+
+/// Whether `error` of `which` ask takes the sweep back: a ledger's refusal of any ask (the
+/// ledger deduplicates: a re-ask of a transfer that landed answers it), and a call never sent
+/// only at its first ask, when nothing else of the sweep went out.
+pub(crate) fn taken_back_on(error: &CallError, which: Ask) -> bool {
+    match error {
+        CallError::Refused(_) => true,
+        CallError::NotSent(_) => which == Ask::First,
+        _ => false,
+    }
+}
+
+/// The sweep of `asset` whose transfer is still asked again, if one is: a second sweep of the
+/// asset waits for it, or the late retry of the first could send what the second already
+/// took, out of what users' swaps hold. Before, nothing waited.
+pub(crate) fn pending(
+    asks: &std::collections::BTreeMap<u64, IcpSweepAsk>,
+    asset: SweepAsset,
+) -> Option<u64> {
+    asks.iter()
+        .find(|(_, ask)| ask.asset == asset)
+        .map(|(id, _)| *id)
+}
+
+/// How long after its first ask a sweep's transfer is left to that ask: the hourly retry never
+/// races a first ask still in flight (whose never-sent answer takes the sweep back).
+pub(crate) const FIRST_ASK_WINDOW_NS: u64 = 10 * 60 * 1_000_000_000;
+
+/// Why a lost sweep's transfer is not asked again now, if it is not: the canister is halted,
+/// its asset holds users' money (the door's own `busy` rule), or its first ask may still be
+/// out (asked under [`FIRST_ASK_WINDOW_NS`] ago). Before, the hourly retry asked whatever held.
+pub(crate) fn retry_held(
+    halted: bool,
+    busy: Option<String>,
+    asked_ns_ago: u64,
+) -> Option<String> {
+    if halted {
+        return Some("the canister is halted".to_string());
+    }
+    if asked_ns_ago < FIRST_ASK_WINDOW_NS {
+        return Some("its first ask may still be out".to_string());
+    }
+    busy
+}
+
+/// The hourly pass's retry of every ICP sweep whose answer was lost, while nothing holds it.
 pub async fn retry_lost() {
     for (id, ask) in timer_state::get().icp_sweeps {
+        let busy = read_state(|state| super::busy(state, ask.asset));
+        let asked_ns_ago = ic_cdk::api::time().saturating_sub(ask.created_at.as_nanos());
+        if let Some(why) = retry_held(require_not_halted().is_err(), busy, asked_ns_ago) {
+            crate::pool::log(&format!("the sweep {id}'s transfer waits: {why}"));
+            continue;
+        }
         let Ok(ledger) = ledger_of(ask.asset) else {
             continue;
         };
-        if let Err(error) = transfer(id, ask, ledger).await {
+        if let Err(error) = transfer(id, ask, ledger, Ask::Again).await {
             crate::pool::log(&format!("the sweep {id}'s transfer: {error:?}"));
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

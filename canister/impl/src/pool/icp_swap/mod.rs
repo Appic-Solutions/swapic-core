@@ -827,7 +827,11 @@ async fn pull(
             )?;
             Err(Stop::Failed(error.to_string()))
         }
-        Err(error @ CallError::Unknown(_)) => Err(Stop::Retry(format!("the pull: {error}"))),
+        // never sent: nothing pulled, asked again as the same pull (never undone for a moment's
+        // trouble)
+        Err(error @ (CallError::Unknown(_) | CallError::NotSent(_))) => {
+            Err(Stop::Retry(format!("the pull: {error}")))
+        }
     }
 }
 
@@ -1258,7 +1262,7 @@ async fn refund(
     let settings = pool_store::ledger()
         .settings
         .ok_or_else(|| Stop::Retry("the pool has no settings".to_string()))?;
-    let Some((ledger, amount)) = refund_of(payout, &settings) else {
+    let Some((ledger, computed)) = refund_of(payout, &settings) else {
         return stop(
             payout.id,
             "ALERT: the refund does not cover its ledger's fee",
@@ -1266,23 +1270,59 @@ async fn refund(
         );
     };
     open(guard)?;
+    let amount = refund_pinned(payout.id, computed);
     match ledgers
         .transfer(ledger, to, amount, refund_dedup(payout))
         .await
     {
-        Ok(block) => record(
-            PoolStep::PayoutUndone {
-                id: payout.id,
-                why: why.clone(),
-                block: Some(block),
-            },
-            clock(),
-        ),
-        Err(error @ CallError::Unknown(_)) => Err(Stop::Retry(format!("the refund: {error}"))),
-        Err(error) => stop(
-            payout.id,
-            &format!("ALERT: the refund was refused: {error}"),
-            clock(),
-        ),
+        // the pin dropped only once the undo is written: a write that failed leaves the
+        // payout undoing, and its next ask is the same transfer the ledger deduplicates
+        Ok(block) => {
+            record(
+                PoolStep::PayoutUndone {
+                    id: payout.id,
+                    why: why.clone(),
+                    block: Some(block),
+                },
+                clock(),
+            )?;
+            refund_answered(payout.id);
+            Ok(())
+        }
+        // asked again as the same refund; one never sent moved nothing
+        Err(error @ (CallError::Unknown(_) | CallError::NotSent(_))) => {
+            Err(Stop::Retry(format!("the refund: {error}")))
+        }
+        Err(error) => {
+            refund_answered(payout.id);
+            stop(
+                payout.id,
+                &format!("ALERT: the refund was refused: {error}"),
+                clock(),
+            )
+        }
     }
+}
+
+/// The amount payout `id`'s undo refund is asked at: the one it was first asked at, else
+/// `computed`, pinned from now on. A retry after a lost answer is then the same transfer the
+/// ledger deduplicates; recomputed after the ledger's fee changed, it would be another, and
+/// the user refunded twice from the pool. Before, every retry recomputed it.
+pub(crate) fn refund_pinned(id: u64, computed: TokenAmount) -> TokenAmount {
+    crate::storage::timer_state::update(|state| {
+        let asked = state.refunds_asked.get_or_insert_with(Default::default);
+        let had = asked.contains_key(&id);
+        (*asked.entry(id).or_insert(computed), !had)
+    })
+}
+
+/// Payout `id`'s undo refund was answered: its pinned amount is dropped.
+pub(crate) fn refund_answered(id: u64) {
+    crate::storage::timer_state::update(|state| {
+        let had = state
+            .refunds_asked
+            .as_mut()
+            .is_some_and(|asked| asked.remove(&id).is_some());
+        ((), had)
+    })
 }

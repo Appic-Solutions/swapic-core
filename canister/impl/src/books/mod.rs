@@ -48,6 +48,36 @@ pub fn network_fee_in(receipt: &Value, path: FeePath) -> TokenAmount {
     fee_steps(&logs, path.usdc, path.runner, path.canister)
 }
 
+/// What the canister books as the fee of its own transaction `signed` (its calldata), off
+/// `receipt`: the receipt's fee steps, never more than the fee steps the canister signed in it.
+/// The receipt is one node's answer, and a log added to it would book a fee the canister never
+/// got, which every hourly check then finds short and no line takes back; a fee step is
+/// always a fixed `usdc.transfer(canister, fee)` (abi.md 6.1), carried verbatim in what the
+/// canister signs.
+pub fn booked_network_fee(receipt: &Value, path: FeePath, signed: &[u8]) -> TokenAmount {
+    network_fee_in(receipt, path).min(signed_fee_steps(signed, path.usdc, path.canister))
+}
+
+/// What the fee steps of the order a signed `runFor` carries pay the canister: each step that
+/// is exactly `usdc.transfer(canister, amount)` (abi.md 6.1). Any other transaction the
+/// canister signs (a finish, a payout's `run`) carries no fee step: nothing. Read from the
+/// order's own steps, so a user's memo or recipe whose bytes spell such a call adds nothing
+/// (before, any matching bytes in the calldata counted).
+pub fn signed_fee_steps(calldata: &[u8], usdc: EvmAddress, canister: EvmAddress) -> TokenAmount {
+    let Some(order) = types::swapic::order_of_run_for(calldata) else {
+        return TokenAmount::ZERO;
+    };
+    order
+        .steps
+        .iter()
+        .filter_map(|step| types::swapic::fee_transfer_of(step, usdc))
+        .filter(|(to, _)| *to == canister)
+        .try_fold(TokenAmount::ZERO, |sum, (_, amount)| {
+            sum.checked_add(TokenAmount::from_u256(amount))
+        })
+        .unwrap_or(TokenAmount::MAX)
+}
+
 /// The fee steps in `logs`: every Runner transfer of `usdc` to `canister` no `PaidOut`
 /// explains, by the one classifier the pool's arrivals read too.
 fn fee_steps(

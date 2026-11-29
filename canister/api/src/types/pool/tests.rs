@@ -192,9 +192,26 @@ fn every_wire_type_survives_candid() {
         src_chain: 42_161,
         src_tx: vec![0xcd; 32],
         memo: Some(vec![1, 1, 2, 3]),
+        base_block: Some(43_000_123),
     };
     let bytes = Encode!(&arrival).unwrap();
     assert_eq!(Decode!(&bytes, PoolArrival).unwrap(), arrival);
+    // a reporter built before `base_block` existed is still understood, with no block
+    #[derive(candid::CandidType)]
+    struct Before {
+        base_tx: Vec<u8>,
+        src_chain: u64,
+        src_tx: Vec<u8>,
+        memo: Option<Vec<u8>>,
+    }
+    let before = Encode!(&Before {
+        base_tx: vec![0xab; 32],
+        src_chain: 42_161,
+        src_tx: vec![0xcd; 32],
+        memo: None,
+    })
+    .unwrap();
+    assert_eq!(Decode!(&before, PoolArrival).unwrap().base_block, None);
     let errors = [
         PoolError::Closed("paused".into()),
         PoolError::AboveTvlCap {

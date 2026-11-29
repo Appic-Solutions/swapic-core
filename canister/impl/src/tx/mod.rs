@@ -735,6 +735,26 @@ pub async fn create_and_send_with(
 /// Fixed by the EVM itself, so no config knob can move it.
 const CANCEL_GAS_LIMIT: u64 = 21_000;
 
+/// The headroom over a chain's own estimate of a cancel: Arbitrum's covers its L1 data at
+/// the price of the moment, which may rise before the cancel lands.
+const CANCEL_GAS_HEADROOM_PCT: u64 = 150;
+
+/// The most gas a cancel's self-transfer is signed with: an estimate past it is one node's
+/// answer gone wrong, and its chain's gas budget refuses the cancel anyway.
+const CANCEL_GAS_MAX: u64 = 500_000;
+
+/// What a cancel's self-transfer is signed with, from the chain's own estimate of it: an L2
+/// whose gas carries its L1 data refuses the 21,000 of a plain transfer as too low (Arbitrum
+/// estimated 21,314 on 2026-11-29), and every replacement keeps the limit, so the nonce and
+/// every later one would never mine. The estimate with headroom, never under 21,000; none over
+/// [`CANCEL_GAS_MAX`] (signed under what the chain asks, it would never mine either: the next
+/// pass reads it again). A cancel whose estimate was not read is not signed either: before, it
+/// was signed at 21,000.
+pub(crate) fn cancel_gas_of(estimate: u64) -> Option<u64> {
+    let gas = (estimate.saturating_mul(CANCEL_GAS_HEADROOM_PCT) / 100).max(CANCEL_GAS_LIMIT);
+    (gas <= CANCEL_GAS_MAX).then_some(gas)
+}
+
 /// Spends every nonce that was handed out and never signed for, with a zero-value transfer
 /// from this canister's address to itself at that exact number (rule A5).
 ///
@@ -773,9 +793,9 @@ pub async fn cancel_stranded() {
 /// What a cancel on `chain_id` pays at `now`: the same door every other send is priced
 /// through, so it carries the same ceilings, and a bad or aged reading refuses it rather
 /// than putting a stale or a huge fee on the chain.
-fn cancel_fees(chain_id: ChainId, now: Timestamp) -> Result<Fees, TxError> {
+fn cancel_fees(chain_id: ChainId, now: Timestamp, gas: GasAmount) -> Result<Fees, TxError> {
     let fees = fees(chain_id, now)?;
-    affordable(chain_id, fees, GasAmount::from(CANCEL_GAS_LIMIT))?;
+    affordable(chain_id, fees, gas)?;
     Ok(fees)
 }
 
@@ -794,12 +814,35 @@ async fn cancel(key: NonceKey) {
     if crate::gas::ensure_fresh(chain_id).await.is_err() {
         return;
     }
-    let now = Timestamp::from_nanos(ic_cdk::api::time());
-    let gas_limit = GasAmount::from(CANCEL_GAS_LIMIT);
-    let Ok(fees) = cancel_fees(chain_id, now) else {
+    let Ok(mine) = ecdsa::canister_address().await else {
         return;
     };
-    let Ok(mine) = ecdsa::canister_address().await else {
+    // the chain's own estimate of the self-transfer, read before the clock and the fees so
+    // they never age over it
+    let estimate = crate::evm_reads::simulate_and_estimate(chain_id, mine, mine, &[])
+        .await
+        .ok()
+        .and_then(|(_, estimate)| estimate);
+    let Some(estimate) = estimate else {
+        crate::pool::log(&format!(
+            "the cancel of nonce {nonce} on chain {chain_id} waits: its gas was not estimated"
+        ));
+        return;
+    };
+    let Some(gas) = cancel_gas_of(estimate) else {
+        crate::pool::log(&format!(
+            "the cancel of nonce {nonce} on chain {chain_id} waits: its estimate {estimate} is \
+             above what a cancel is signed with"
+        ));
+        return;
+    };
+    let gas_limit = GasAmount::from(gas);
+    // the estimate's outcall may have aged the gas reading past its limit: read again
+    if crate::gas::refresh_if_aged(chain_id).await.is_err() {
+        return;
+    }
+    let now = Timestamp::from_nanos(ic_cdk::api::time());
+    let Ok(fees) = cancel_fees(chain_id, now, gas_limit) else {
         return;
     };
     // the fold may have moved while the address was being read: a signed record that arrived
@@ -1279,7 +1322,7 @@ fn landed(
                     let receipt = parse_receipt(value, &entry.hashes).ok()?;
                     Some(Receipt {
                         network_fee: fee_path.map_or(types::TokenAmount::ZERO, |path| {
-                            crate::books::network_fee_in(value, path)
+                            crate::books::booked_network_fee(value, path, &entry.data)
                         }),
                         eco_intent: fee_path.and_then(|path| eco_intent_in(value, &path)),
                         across: across_pin.map(|pin| {

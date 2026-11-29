@@ -204,14 +204,14 @@ fn each_cancel_is_priced_at_its_own_instant() {
             priority_fee: WeiPerGas::from(100_000_000_u64),
         };
         chain_data::put(ChainId::BASE, reading(1_000_000_000), at(100));
-        let first = cancel_fees(ChainId::BASE, at(105)).expect("the first cancel is priced");
+        let first = cancel_fees(ChainId::BASE, at(105), GasAmount::from(CANCEL_GAS_LIMIT)).expect("the first cancel is priced");
         assert_eq!(first.max_fee(), WeiPerGas::from(2_100_000_000_u64));
 
         // the first cancel's signature took fifteen seconds: at the second cancel's own
         // instant the reading is past `chain_data_max_age`, and pricing on the pass's
         // instant would have hidden that
         assert_eq!(
-            cancel_fees(ChainId::BASE, at(120)),
+            cancel_fees(ChainId::BASE, at(120), GasAmount::from(CANCEL_GAS_LIMIT)),
             Err(TxError::StaleChainData {
                 chain_id: ChainId::BASE
             }),
@@ -220,7 +220,7 @@ fn each_cancel_is_priced_at_its_own_instant() {
 
         // and a reading pushed while the first was signing is the one the second sees
         chain_data::put(ChainId::BASE, reading(3_000_000_000), at(118));
-        let second = cancel_fees(ChainId::BASE, at(120)).expect("the second cancel is priced");
+        let second = cancel_fees(ChainId::BASE, at(120), GasAmount::from(CANCEL_GAS_LIMIT)).expect("the second cancel is priced");
         assert_eq!(
             second.max_fee(),
             WeiPerGas::from(6_100_000_000_u64),
@@ -1634,4 +1634,51 @@ fn least_gas_is_the_intrinsic_floor_of_the_data() {
     assert_eq!(least_gas(&[0]), 21_010);
     assert_eq!(least_gas(&[1]), 21_040);
     assert_eq!(least_gas(&[0, 1, 2]), 21_000 + 10 * (1 + 4 * 2));
+}
+
+/// A cancel is signed at the chain's own estimate of its self-transfer with headroom, never
+/// under 21,000: Arbitrum's gas carries its L1 data, and it refused the 21,000 of a plain
+/// transfer as too low (it estimated 21,314 on 2026-11-29), which kept the nonce, and every
+/// later one of the chain, from ever mining. Where no estimate is read, nothing is signed.
+#[test]
+fn a_cancel_is_signed_at_its_chains_own_estimate() {
+    assert_eq!(cancel_gas_of(21_314), Some(31_971));
+    assert_eq!(cancel_gas_of(21_000), Some(31_500));
+    assert_eq!(cancel_gas_of(5_000), Some(CANCEL_GAS_LIMIT));
+    // above a self-transfer's sane most it is not signed (under what the chain asks, it would
+    // never mine): the next pass reads it again (Y6 of the xhigh review)
+    assert_eq!(cancel_gas_of(400_000), None);
+    assert_eq!(cancel_gas_of(u64::MAX), None);
+}
+
+/// C24 of the review (2026-11-29): an entry is pushed again (rebroadcast or replaced) only
+/// while the outbox still holds it open as the same transaction: one that closed, or was
+/// replaced, while the pass's reads were out never goes out again from the pass's old copy.
+#[test]
+fn only_an_entry_still_open_is_pushed_again() {
+    crate::storage::on_fresh_memory(|| {
+        crate::storage::init();
+        let entry = entry_with(3, 1);
+        assert!(!still_open(&entry), "not in the outbox at all");
+        outbox::put(entry.clone());
+        assert!(still_open(&entry));
+        outbox::put(OutboxEntry {
+            status: OutboxStatus::Queued,
+            ..entry.clone()
+        });
+        assert!(!still_open(&entry), "not out any more");
+        // closed short of its crediting depth, held for its bytes (K13 of the final review)
+        outbox::put(OutboxEntry {
+            closed_at: Some(BlockNumber::new(5)),
+            ..entry.clone()
+        });
+        assert!(!still_open(&entry), "closed, its bytes kept");
+        outbox::remove(entry.key());
+        assert!(!still_open(&entry), "closed meanwhile");
+        outbox::put(OutboxEntry {
+            hashes: vec![TxHash::new([0; 32]), TxHash::new([9; 32])],
+            ..entry.clone()
+        });
+        assert!(!still_open(&entry), "replaced meanwhile");
+    });
 }

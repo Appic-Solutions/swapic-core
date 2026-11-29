@@ -133,8 +133,11 @@ fn a_fill_that_is_not_the_transfers_is_held() {
     );
 }
 
+/// A fast fill's `relayer` is where its filler is repaid, and its tokens come from the fill's
+/// caller (the verified SpokePool on Base): a relayer paying from a hot wallet and repaid to a
+/// treasury still fills the deposit. Before, the canister held the fill as an orphan.
 #[test]
-fn a_transfer_another_sent_after_the_fill_is_not_the_fills() {
+fn a_fill_paid_from_another_address_than_its_repayment_is_the_fills() {
     // ADAPTED: the transfer's sender is someone else than the fill's relayer
     let mut raw = fills()["fill"].clone();
     for log in raw["logs"].as_array_mut().unwrap() {
@@ -142,10 +145,10 @@ fn a_transfer_another_sent_after_the_fill_is_not_the_fills() {
             log["topics"][1] = json!(format!("0x{}{}", "0".repeat(24), "77".repeat(20)));
         }
     }
-    assert_eq!(
-        explained(&receipt(&raw), &base_pool()),
-        Explained::Mismatch("the fill's relayer did not send it")
-    );
+    let Explained::Fill(filled) = explained(&receipt(&raw), &base_pool()) else {
+        panic!("the fill explains the transfer its caller paid");
+    };
+    assert_eq!(filled.relayer, word(address(RELAYER)));
 }
 
 #[test]
@@ -259,7 +262,15 @@ fn a_slow_fill_comes_from_the_spoke_pool() {
     raw["logs"][0]["data"] = json!(format!("0x{}", hex::encode(&data)));
     assert_eq!(
         explained(&receipt(&raw), &pool),
-        Explained::Mismatch("the fill's relayer did not send it")
+        Explained::Mismatch("a fast fill's tokens never come from the SpokePool")
+    );
+    // and a slow fill's never from anyone else
+    data[last] = 2;
+    raw["logs"][0]["data"] = json!(format!("0x{}", hex::encode(&data)));
+    raw["logs"][1]["topics"][1] = json!(format!("0x{}{}", "0".repeat(24), "77".repeat(20)));
+    assert_eq!(
+        explained(&receipt(&raw), &pool),
+        Explained::Mismatch("a slow fill's tokens come from the SpokePool")
     );
 }
 
@@ -360,7 +371,7 @@ fn an_unrelated_fill_before_a_refund_does_not_hold_it() {
     let stranger = address("0x7777777777777777777777777777777777777777");
     assert_eq!(
         explain(&multicall.logs, index, stranger, value, &pool, &mut Vec::new()),
-        Explained::Mismatch("the fill's relayer did not send it")
+        Explained::Mismatch("the fill is not to the canister")
     );
 }
 
@@ -670,4 +681,63 @@ fn refund_waits_for(mut payout: EvmPayout) {
     // read unfilled: owed back, credited at once
     payout.reclaim = Some(Reclaim::Pending);
     assert!(!unread_refundable(std::slice::from_ref(&payout), usdc(10), 2_000));
+}
+
+/// Y5 of the xhigh review (2026-11-29): a payout whose receipt showed no deposit, stopped for a
+/// human, is owed back from its signed Across step: a refund that may be its own (past the
+/// step's fill deadline, covering its amount) waits, never booked as the canister's surplus.
+#[test]
+fn a_refund_waits_for_a_stopped_payout_owed_back_from_its_step() {
+    crate::storage::on_fresh_memory(|| {
+        crate::storage::init();
+        let id = crate::storage::pool::tests::waiting_withdrawal(
+            "0x1111111111111111111111111111111111111111".parse().unwrap(),
+        );
+        let mut payout = crate::storage::pool::payout(id).unwrap();
+        let deposit = types::swapic::across::AcrossDeposit {
+            periphery: EvmAddress::new([0x97; 20]),
+            spoke_pool: EvmAddress::new([0x4e; 20]),
+            input_token: EvmAddress::new([0x83; 20]),
+            output_token: EvmAddress::new([0x8a; 20]),
+            output_amount: alloy_primitives::U256::from(1u8),
+            min_expected: alloy_primitives::U256::from(1u8),
+            depositor: EvmAddress::new([0x8f; 20]),
+            recipient: EvmAddress::new([0x77; 20]),
+            destination_chain_id: 56,
+            exclusive_relayer: EvmAddress::ZERO,
+            quote_timestamp: 1_000,
+            fill_deadline: 1_500,
+            exclusivity: 0,
+            message: Vec::new(),
+        };
+        let order = types::swapic::Order {
+            r#ref: [1; 32].into(),
+            payer: alloy_primitives::Address::repeat_byte(0x8f),
+            tokenIn: alloy_primitives::Address::repeat_byte(0x83),
+            amountIn: alloy_primitives::U256::from(1u8),
+            deadline: alloy_primitives::U256::from(1_800_000_000u64),
+            steps: vec![types::swapic::Step {
+                target: alloy_primitives::Address::repeat_byte(0x97),
+                data: deposit.calldata().into(),
+                token: alloy_primitives::Address::repeat_byte(0x83),
+                min: alloy_primitives::U256::from(1u8),
+                writes: Vec::new(),
+            }],
+            payout: types::swapic::Payout {
+                token: alloy_primitives::Address::ZERO,
+                recipient: alloy_primitives::Address::ZERO,
+                minOut: alloy_primitives::U256::ZERO,
+            },
+            memo: Vec::new().into(),
+        };
+        payout.order = Some(types::pool::payout::PinnedOrder {
+            order_id: [2; 32],
+            order: types::swapic::encode_order(&order),
+            gas_limit: 400_000,
+            deadline_s: 1_800_000_000,
+        });
+        let amount = payout.amount.unwrap();
+        assert!(unread_refundable(std::slice::from_ref(&payout), amount, 2_000));
+        assert!(!unread_refundable(std::slice::from_ref(&payout), amount, 1_499));
+    });
 }

@@ -129,11 +129,9 @@ fn a_routed_move_signs_its_pinned_order_again_only_within_its_deadline_and_rever
         next(&routed, at(0), false, FILL_WAIT),
         Next::Stuck(_)
     ));
+    // past its deadline, whether it ran is read before it routes again
     routed.reverts = Some(1);
-    assert!(matches!(
-        next(&routed, at(3_500), false, FILL_WAIT),
-        Next::Stuck(_)
-    ));
+    assert_eq!(next(&routed, at(3_500), false, FILL_WAIT), Next::Expired);
 }
 
 /// Prod, 2026-11-08: a move that could not sign for an hour stopped on its order's deadline, and
@@ -166,10 +164,27 @@ fn a_move_never_signed_takes_a_fresh_order_past_its_deadline() {
     routed.stuck = None;
     routed.tx_hash = Some(TxHash::new([2; 32]));
     routed.reverted_block = Some(BlockNumber::new(500));
+    // signed and reverted in a known block: whether it ran is read past its deadline
+    assert_eq!(next(&routed, at(3_480), false, FILL_WAIT), Next::Expired);
+    routed.reverted_block = None;
     assert!(matches!(
         next(&routed, at(3_480), false, FILL_WAIT),
         Next::Stuck(why) if why.contains("deadline")
     ));
+}
+
+/// A move whose signed order reverted and expired: unrun at an agreed block past its deadline,
+/// it routes again; run after all, a human decides; not read, asked again. Before, every such
+/// move stopped for good, and its only other exit wrote its amount off the stakers while its
+/// USDC sat at the canister's address.
+#[test]
+fn an_expired_order_read_unrun_routes_the_move_again() {
+    assert_eq!(expired_step(7, Ok(false)), Ok(PoolStep::MoveUnfilled { id: 7 }));
+    assert!(matches!(
+        expired_step(7, Ok(true)),
+        Ok(PoolStep::MoveStuck { id: 7, ref why }) if why.contains("ran after all")
+    ));
+    assert!(expired_step(7, Err("no agreement".to_string())).is_err());
 }
 
 #[test]
@@ -257,6 +272,8 @@ struct Fake {
     landed: Option<Result<TransferRead, String>>,
     /// What the minter may still pull on either ledger (none: approved again).
     allowance: Nat,
+    /// A halt lands while an approval is out.
+    halts_on_approve: bool,
 }
 
 impl IcpCalls for Fake {
@@ -290,6 +307,9 @@ impl IcpCalls for Fake {
             dedup.memo,
             dedup.created_at_nanos,
         ));
+        if self.halts_on_approve {
+            crate::storage::halt::set_halted(true);
+        }
         Ok(())
     }
 
@@ -1144,6 +1164,33 @@ fn a_lost_answer_is_never_read_as_nothing_burned() {
     });
 }
 
+/// A minter's call that never left the canister (ic-cdk's failed send) burned nothing: the
+/// move is refused and asked again, its ckUSDC back in reserve, never stopped as a minter's
+/// answer lost. Before, it read as a lost answer and the move stopped for a controller.
+#[test]
+fn a_minter_call_never_sent_is_refused_and_asked_again() {
+    on_fresh_memory(|| {
+        let id = pool_with_move(MoveDirection::IcpToBase, usdc(1_000), TokenAmount::ZERO);
+        let item = super::super::item(id).unwrap();
+        let unsent = Fake {
+            balance: Nat::from(30_000_000_000_000_u64),
+            withdraw: Some(Err(ic::WithdrawFailure::NotSent(
+                "SysTransient: Couldn't send message".to_string(),
+            ))),
+            ..Fake::default()
+        };
+        block_on(withdraw(&unsent, &item, &ctx())).unwrap();
+        let item = super::super::item(id).unwrap();
+        assert_eq!(item.status, MoveStatus::Open);
+        assert_eq!(item.stuck, None);
+        let icp = ledger().pockets.icp;
+        assert_eq!(
+            (icp.reserved, icp.in_flight),
+            (usdc(1_000), TokenAmount::ZERO)
+        );
+    });
+}
+
 /// CR-07: a proposal whose order would be past its signing margin by the time the move is
 /// signed is passed over for the canister's own route: taken, it would only stop the move as
 /// stuck at its first signature.
@@ -1218,4 +1265,48 @@ fn a_move_that_took_all_of_free_never_loses_the_minters_answer() {
             assert_eq!(ledger().moves().cost, TokenAmount::ZERO);
         });
     }
+}
+
+/// C18 of the review (2026-11-29): a halt that lands while the minter's approvals are out
+/// stops the withdrawal before the call that burns the ckUSDC, and the move waits. Before, the
+/// call went on.
+#[test]
+fn a_halt_during_the_approvals_stops_the_withdrawal() {
+    on_fresh_memory(|| {
+        let id = pool_with_move(MoveDirection::IcpToBase, usdc(1_000), TokenAmount::ZERO);
+        let halting = Fake {
+            balance: Nat::from(30_000_000_000_000_u64),
+            withdraw: Some(Ok(5)),
+            halts_on_approve: true,
+            ..Fake::default()
+        };
+        let item = super::super::item(id).unwrap();
+        assert!(block_on(withdraw(&halting, &item, &ctx())).is_err());
+        assert!(!halting
+            .asked
+            .borrow()
+            .iter()
+            .any(|asked| matches!(asked, Asked::Withdraw(..))));
+        assert_eq!(super::super::item(id).unwrap().status, MoveStatus::Open);
+    });
+}
+
+/// K12 of the final review (2026-11-29): the ICP pocket's own shortfall latch, which its hourly
+/// check records in a message of its own, stops a move's next call that moves money as a halt
+/// or a pause does. Before, only those two were read there.
+#[test]
+fn the_icp_pockets_latch_stops_a_moves_next_call() {
+    on_fresh_memory(|| {
+        let _ = pool_with_move(MoveDirection::IcpToBase, usdc(1_000), TokenAmount::ZERO);
+        assert_eq!(landed_stop(), None);
+        crate::pool::icp::note_icp_check(
+            Ok(types::pool::IcpCheck {
+                observed: usdc(900),
+                expected: usdc(1_000),
+                shortfall: true,
+            }),
+            at(9),
+        );
+        assert!(landed_stop().is_some_and(|why| why.contains("latched short")));
+    });
 }

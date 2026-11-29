@@ -4,7 +4,10 @@
 //! so the local mocks implement the same calls and a real canister answers them.
 //!
 //! A call that the system rejects is `Unknown`: it may or may not have run, which is what
-//! the flow's begun markers are for. A reply the callee gave is definite.
+//! the flow's begun markers are for. A reply the callee gave is definite. Only two rejects
+//! say nothing ran, `NotSent`: ic-cdk's own failed send (the call never left the canister:
+//! no cycles room, no queue room) and `DestinationInvalid` (no such canister). A reply that
+//! does not decode comes back as `CanisterError`, though the callee ran: it stays `Unknown`.
 
 #[cfg(test)]
 mod tests;
@@ -17,6 +20,8 @@ use serde::Deserialize;
 pub enum CallError {
     /// The system rejected the call, or its reply did not decode: it may have run.
     Unknown(String),
+    /// The call never reached a callee: nothing ran, and asking again is safe.
+    NotSent(String),
     /// The callee answered a refusal: nothing moved.
     Refused(String),
     /// The ledger's deduplication window passed (`TooOld`): a retry can no longer tell
@@ -28,6 +33,7 @@ impl std::fmt::Display for CallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CallError::Unknown(reason) => write!(f, "outcome unknown: {reason}"),
+            CallError::NotSent(reason) => write!(f, "never sent: {reason}"),
             CallError::Refused(reason) => write!(f, "refused: {reason}"),
             CallError::Expired(reason) => write!(f, "outcome unknown for good: {reason}"),
         }
@@ -44,7 +50,80 @@ async fn call<
 ) -> Result<R, CallError> {
     ic_cdk::call(canister, method, args)
         .await
-        .map_err(|(code, message)| CallError::Unknown(format!("{code:?}: {message}")))
+        .map_err(|(code, message)| rejected(code, &message, ""))
+}
+
+/// A call to an ICRC ledger: a reject the system gave before delivering it says it never ran
+/// (`NotSent`, [`ledger_rejected`]); the ledger's own reject or trap may follow a transfer it
+/// committed before an await (`Unknown`); the reply is decoded apart, so a reply that came back
+/// and does not decode (the ledger ran) is `Unknown` too.
+async fn ledger_call<
+    A: candid::utils::ArgumentEncoder,
+    R: for<'de> candid::utils::ArgumentDecoder<'de>,
+>(
+    ledger: Principal,
+    method: &str,
+    args: A,
+) -> Result<R, CallError> {
+    let bytes = candid::utils::encode_args(args)
+        .map_err(|error| CallError::Refused(format!("{method}'s argument: {error}")))?;
+    let reply = ic_cdk::api::call::call_raw(ledger, method, bytes, 0)
+        .await
+        .map_err(|(code, message)| ledger_rejected(code, &message, method))?;
+    candid::utils::decode_args(&reply).map_err(|error| {
+        CallError::Unknown(format!("{method}: the ledger's reply did not decode: {error}"))
+    })
+}
+
+/// What a reject of a ledger's `method` with `code` and `message` says: nothing moved when the
+/// system answered it (`SysTransient`: never delivered; `DestinationInvalid`: no such ledger);
+/// else as [`rejected`]. The ledger's own reject or trap (`CanisterReject`, `CanisterError`)
+/// may follow a transfer it committed before an await (DFINITY's ledger archives after one, a
+/// listed token's ledger may do anything): it may have run. Before, those were never sent, and
+/// a payout on a ledger that does not deduplicate was asked twice.
+pub(crate) fn ledger_rejected(
+    code: ic_cdk::api::call::RejectionCode,
+    message: &str,
+    method: &str,
+) -> CallError {
+    use ic_cdk::api::call::RejectionCode;
+    match code {
+        RejectionCode::SysTransient | RejectionCode::DestinationInvalid => {
+            CallError::NotSent(format!("{method}: {code:?}: {message}"))
+        }
+        _ => rejected(code, message, method),
+    }
+}
+
+/// Whether a call answered never sent with `why` can never be sent (no such canister, as
+/// [`rejected`] and [`ledger_rejected`] name it), not merely not now (a full queue, a frozen
+/// callee, a ledger's own `TemporarilyUnavailable`).
+pub(crate) fn never_sendable(why: &str) -> bool {
+    why.contains("DestinationInvalid")
+}
+
+/// What ic-cdk 0.17 answers, with no callee involved, when `call_perform` fails: the call
+/// never left the canister.
+const SEND_FAILED: &str = "Couldn't send message";
+
+/// What a reject of `method` (empty: none named) with `code` and `message` says of the call:
+/// it never ran (ic-cdk's failed send, its `SysTransient` code and its text both: a callee may
+/// reject with that text itself; or no such canister), or it may have.
+pub(crate) fn rejected(
+    code: ic_cdk::api::call::RejectionCode,
+    message: &str,
+    method: &str,
+) -> CallError {
+    use ic_cdk::api::call::RejectionCode;
+    let named = match method {
+        "" => format!("{code:?}: {message}"),
+        method => format!("{method}: {code:?}: {message}"),
+    };
+    let failed_send = message == SEND_FAILED && code == RejectionCode::SysTransient;
+    if failed_send || code == RejectionCode::DestinationInvalid {
+        return CallError::NotSent(named);
+    }
+    CallError::Unknown(named)
 }
 
 #[derive(CandidType, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -204,7 +283,7 @@ async fn call_read<
         Err((code @ (RejectionCode::CanisterReject | RejectionCode::CanisterError), message)) => {
             Ok(Err(format!("{method}: {code:?}: {message}")))
         }
-        Err((code, message)) => Err(CallError::Unknown(format!("{method}: {code:?}: {message}"))),
+        Err((code, message)) => Err(rejected(code, &message, method)),
     }
 }
 
@@ -784,7 +863,8 @@ pub async fn icrc1_transfer(
         memo: Some(dedup.memo.to_vec()),
         created_at_time: Some(dedup.created_at_nanos),
     };
-    let (answer,): (Result<Nat, TransferError>,) = call(ledger, "icrc1_transfer", (arg,)).await?;
+    let (answer,): (Result<Nat, TransferError>,) =
+        ledger_call(ledger, "icrc1_transfer", (arg,)).await?;
     transfer_outcome(answer)
 }
 
@@ -795,7 +875,8 @@ fn transfer_outcome(answer: Result<Nat, TransferError>) -> Result<u64, CallError
     match answer {
         Ok(block) => Ok(nat_u64(&block)),
         Err(TransferError::Duplicate { duplicate_of }) => Ok(nat_u64(&duplicate_of)),
-        Err(TransferError::TemporarilyUnavailable) => Err(CallError::Unknown(
+        // the ledger's own answer that it did nothing now (ICRC-1): asked again, uncounted
+        Err(TransferError::TemporarilyUnavailable) => Err(CallError::NotSent(
             "the ledger is temporarily unavailable".to_string(),
         )),
         Err(TransferError::TooOld) => Err(CallError::Expired(
@@ -826,11 +907,12 @@ pub async fn icrc2_transfer_from(
         created_at_time: Some(dedup.created_at_nanos),
     };
     let (answer,): (Result<Nat, TransferFromError>,) =
-        call(ledger, "icrc2_transfer_from", (arg,)).await?;
+        ledger_call(ledger, "icrc2_transfer_from", (arg,)).await?;
     match answer {
         Ok(block) => Ok(nat_u64(&block)),
         Err(TransferFromError::Duplicate { duplicate_of }) => Ok(nat_u64(&duplicate_of)),
-        Err(TransferFromError::TemporarilyUnavailable) => Err(CallError::Unknown(
+        // the ledger's own answer that it did nothing now (ICRC-2): asked again, uncounted
+        Err(TransferFromError::TemporarilyUnavailable) => Err(CallError::NotSent(
             "the ledger is temporarily unavailable".to_string(),
         )),
         Err(TransferFromError::TooOld) => Err(CallError::Expired(
@@ -943,7 +1025,8 @@ async fn approve(
         memo: None,
         created_at_time: None,
     };
-    let (answer,): (Result<Nat, ApproveError>,) = call(ledger, "icrc2_approve", (arg,)).await?;
+    let (answer,): (Result<Nat, ApproveError>,) =
+        ledger_call(ledger, "icrc2_approve", (arg,)).await?;
     match answer {
         Ok(_) | Err(ApproveError::Duplicate { .. }) => Ok(()),
         Err(error) => Err(CallError::Refused(format!("{error:?}"))),
@@ -970,10 +1053,11 @@ pub async fn icrc2_approve_once(
         memo: Some(dedup.memo.to_vec()),
         created_at_time: Some(dedup.created_at_nanos),
     };
-    let (answer,): (Result<Nat, ApproveError>,) = call(ledger, "icrc2_approve", (arg,)).await?;
+    let (answer,): (Result<Nat, ApproveError>,) =
+        ledger_call(ledger, "icrc2_approve", (arg,)).await?;
     match answer {
         Ok(_) | Err(ApproveError::Duplicate { .. }) => Ok(()),
-        Err(ApproveError::TemporarilyUnavailable) => Err(CallError::Unknown(
+        Err(ApproveError::TemporarilyUnavailable) => Err(CallError::NotSent(
             "the ledger is temporarily unavailable".to_string(),
         )),
         Err(ApproveError::TooOld) => Err(CallError::Expired(
@@ -1355,6 +1439,9 @@ pub enum WithdrawFailure {
     /// pending, 100 at once), but nothing tells such a trap from one after a burn, so this
     /// never says nothing was burned.
     Unknown(String),
+    /// The call never reached the minter (ic-cdk's failed send, or no such canister): nothing
+    /// was burned.
+    NotSent(String),
 }
 
 /// `withdraw_erc20` to `recipient`, the ckERC20 burned from the canister's account at
@@ -1379,7 +1466,10 @@ pub async fn withdraw_erc20(
     let (answer,): (Result<RetrieveErc20Request, WithdrawErc20Error>,) =
         call(minter, "withdraw_erc20", (arg,))
             .await
-            .map_err(|error| WithdrawFailure::Unknown(error.to_string()))?;
+            .map_err(|error| match error {
+                CallError::NotSent(why) => WithdrawFailure::NotSent(why),
+                error => WithdrawFailure::Unknown(error.to_string()),
+            })?;
     answer.map_err(WithdrawFailure::Refused)
 }
 

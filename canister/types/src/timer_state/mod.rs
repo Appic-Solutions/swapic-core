@@ -180,6 +180,21 @@ pub struct TimerState {
     /// booked. None until the upgrade that starts it, and it stays when it is done.
     #[n(13)]
     pub fee_catch_up: Option<FeeCatchUp>,
+    /// Each ICP swap payout's drives failed in a row (a begun sale whose outcome is unknown,
+    /// say): at [`crate::pool::MAX_PAYOUT_ATTEMPTS`] it stops for a human, as a deposit's
+    /// payout does. Dropped once a drive goes through, or it stops.
+    #[n(14)]
+    pub payout_failures: Option<BTreeMap<u64, u32>>,
+    /// The amount each ICP swap's undo refund was first asked at, by payout: every retry asks
+    /// that same transfer, which the ledger deduplicates. One recomputed after a ledger's fee
+    /// changed would be another transfer, a second refund. Dropped once answered.
+    #[n(15)]
+    pub refunds_asked: Option<BTreeMap<u64, crate::TokenAmount>>,
+    /// The block each Across refund kept aside (`across_refunds_waiting`) was logged in: a
+    /// receipt too large to read whole is read again from that block's logs. None for one kept
+    /// before this field existed.
+    #[n(16)]
+    pub across_refund_blocks: Option<BTreeMap<crate::hash::TxHash, crate::numeric::BlockNumber>>,
 }
 
 /// The most Across refunds the read of Base keeps aside: past it, the read stops before the

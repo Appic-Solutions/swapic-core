@@ -10,7 +10,7 @@ use crate::storage::memory::{sanctions_memory, Memory};
 use ic_stable_structures::StableBTreeMap;
 use std::cell::RefCell;
 use thiserror::Error;
-use types::{Address, EvmAddress};
+use types::Address;
 
 /// The most addresses the set holds. Far above any sanctions list there is, and a backstop
 /// against a compromised or looping watcher filling stable memory, not a business limit.
@@ -35,18 +35,22 @@ pub fn init() {
 }
 
 /// The one spelling the set holds an address under. An EVM address is twenty bytes and its
-/// text is a spelling of them, so it is held in lower case and a checksummed or upper-case
-/// spelling of the same bytes finds it; text that is not an EVM address is held as it came,
-/// because a base58 address is another address in another case.
+/// text is a spelling of them, so it is held in lower case under `0x` and any spelling of
+/// the same bytes finds it: checksummed, upper case, a checksum that does not hold, a `0X`
+/// prefix, spaces around it (a list pasted from a sanctions feed). Before, those were held
+/// as they came and screened nothing. Text that is not an EVM address is held as it came
+/// less the spaces around it, because a base58 address is another address in another case.
 fn key(address: &Address) -> Address {
-    match address.as_str().parse::<EvmAddress>() {
-        Ok(_) => address
-            .as_str()
-            .to_ascii_lowercase()
-            .parse()
-            .expect("BUG: lower-casing ascii keeps the byte length"),
-        Err(_) => address.clone(),
-    }
+    let text = address.as_str().trim();
+    let hex = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"));
+    let spelled = match hex {
+        Some(hex) if hex.len() == 40 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) => {
+            format!("0x{}", hex.to_ascii_lowercase())
+        }
+        _ => text.to_string(),
+    };
+    debug_assert!(spelled.len() <= address.as_str().len());
+    spelled.parse().unwrap_or_else(|_| address.clone())
 }
 
 pub fn is_sanctioned(address: &Address) -> bool {
@@ -67,7 +71,13 @@ pub(crate) fn len() -> u64 {
 pub fn apply(add: &[Address], remove: &[Address]) -> Result<u64, SanctionsError> {
     SANCTIONED.with(|set| {
         let mut set = set.borrow_mut();
-        let removed: std::collections::BTreeSet<Address> = remove.iter().map(key).collect();
+        // each as the set holds it now, and as it came: one stored before every spelling was
+        // held under one key is removed by that same spelling too (before, only its key went,
+        // and an entry stored raw could never be removed)
+        let removed: std::collections::BTreeSet<Address> = remove
+            .iter()
+            .flat_map(|address| [key(address), address.clone()])
+            .collect();
         let new: std::collections::BTreeSet<Address> = add
             .iter()
             .map(key)

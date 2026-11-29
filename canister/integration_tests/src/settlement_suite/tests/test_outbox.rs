@@ -174,6 +174,31 @@ fn advance(pic: &PocketIc, canister: Principal, by: Duration) {
     for _ in 0..4 {
         pic.tick();
     }
+    // a cancel the pass started reads the chain's estimate of it first, answered as a chain
+    // answers a self-transfer, and is then signed
+    if mock_estimates(pic) > 0 {
+        settle(pic);
+    }
+}
+
+/// A cancel's own read of its self-transfer: one batch of an `eth_call` and an
+/// `eth_estimateGas`.
+fn is_estimate(request: &CanisterHttpRequest) -> bool {
+    methods(request) == ["eth_call", "eth_estimateGas"]
+}
+
+/// Answers every pending estimate of a cancel at a self-transfer's 21,000 gas; only the
+/// answer is mocked, the rounds that take it are the caller's. How many it answered.
+fn mock_estimates(pic: &PocketIc) -> usize {
+    let estimates: Vec<CanisterHttpRequest> = pic
+        .get_canister_http()
+        .into_iter()
+        .filter(is_estimate)
+        .collect();
+    for request in &estimates {
+        mock_reply(pic, request, vec![json!("0x"), json!("0x5208")]);
+    }
+    estimates.len()
 }
 
 /// The methods one pending outcall asks for, in order.
@@ -198,6 +223,18 @@ fn params(request: &CanisterHttpRequest, n: usize) -> Value {
 }
 
 fn reply(pic: &PocketIc, request: &CanisterHttpRequest, results: Vec<Value>) {
+    mock_reply(pic, request, results);
+    // the pass continues where its await left off, and what it does next may be another
+    // await of its own: a signature takes several rounds. An outcall left unanswered
+    // across a clock jump times out, so every answer is delivered, and worked through,
+    // before the test moves on.
+    for _ in 0..12 {
+        pic.tick();
+    }
+}
+
+/// The answer to one pending outcall, with no rounds after it.
+fn mock_reply(pic: &PocketIc, request: &CanisterHttpRequest, results: Vec<Value>) {
     let body: Vec<Value> = results
         .into_iter()
         .enumerate()
@@ -213,13 +250,6 @@ fn reply(pic: &PocketIc, request: &CanisterHttpRequest, results: Vec<Value>) {
         }),
         additional_responses: vec![],
     });
-    // the pass continues where its await left off, and what it does next may be another
-    // await of its own: a signature takes several rounds. An outcall left unanswered
-    // across a clock jump times out, so every answer is delivered, and worked through,
-    // before the test moves on.
-    for _ in 0..12 {
-        pic.tick();
-    }
 }
 
 /// Answers whatever the pending outcall asks: a hash for every broadcast, the head block
@@ -234,6 +264,7 @@ fn answer_pending(pic: &PocketIc, latest: u64, receipt: &Value) -> Vec<String> {
             .map(|method| match method.as_str() {
                 "eth_blockNumber" => json!(format!("0x{latest:x}")),
                 "eth_getTransactionReceipt" => receipt.clone(),
+                "eth_estimateGas" => json!("0x5208"),
                 _ => json!("0x1111111111111111111111111111111111111111111111111111111111111111"),
             })
             .collect();
@@ -1450,6 +1481,22 @@ fn each_cancel_of_a_pass_reads_the_clock_for_itself() {
     pic.advance_time(STRANDED_AFTER);
     push_reading(&pic, canister);
     pic.tick();
+    // the first cancel reads its estimate first: answered, and the round that takes it
+    // asks for the cancel's signature
+    let mut estimated = mock_estimates(&pic);
+    for _ in 0..4 {
+        if estimated > 0 {
+            break;
+        }
+        pic.tick();
+        estimated = mock_estimates(&pic);
+    }
+    assert_eq!(estimated, 1, "the first cancel's own estimate");
+    // two rounds take the answer and ask for the signature, which takes more (measured
+    // 2026-11-29: at five rounds it is back)
+    for _ in 0..2 {
+        pic.tick();
+    }
     assert!(
         of_kind(events(&pic, canister), is_cancelled).is_empty(),
         "the first cancel is still waiting for its signature"

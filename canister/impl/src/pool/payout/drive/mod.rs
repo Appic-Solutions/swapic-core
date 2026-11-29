@@ -237,7 +237,9 @@ pub async fn pull_stake(
         Err(error @ CallError::Expired(_)) => Err(Stop::Failed(format!(
             "ALERT: the pull's outcome can no longer be known: {error}"
         ))),
-        Err(error @ CallError::Unknown(_)) => Err(Stop::Retry(format!("the pull: {error}"))),
+        Err(error @ (CallError::Unknown(_) | CallError::NotSent(_))) => {
+            Err(Stop::Retry(format!("the pull: {error}")))
+        }
     }
 }
 

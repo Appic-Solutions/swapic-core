@@ -162,8 +162,8 @@ fn transfers(logs: &[Log], token: EvmAddress, to: EvmAddress) -> Vec<(u64, EvmAd
 
 /// What explains the canister's transfer at `index` from `from` of `value` in `logs`
 /// (attack H1, M3, 10.3 #19): the closest `FilledRelay` of the SpokePool pin before it, with
-/// no other transfer to the canister between them, when the pair is one fill (its relayer the
-/// sender, or the SpokePool for a slow fill; the canister its first and its updated recipient;
+/// no other transfer to the canister between them, when the pair is one fill (the SpokePool
+/// the sender of a slow fill and never of a fast one; the canister its first and its updated recipient;
 /// no message; the pool chain's USDC; exactly what arrived; from a chain a deposit may come
 /// from); else, for a transfer from the SpokePool, a refund leaf or the canister's own claim
 /// paying it, whatever fill came before (the SpokePool executes fills and refund leaves in one
@@ -216,19 +216,26 @@ fn paired_fill(
     })
 }
 
-/// Whether `filled` is the fill that sent `value` from `from` to the canister.
+/// Whether `filled` is the fill that sent `value` from `from` to the canister. A slow fill pays
+/// out of the SpokePool's reserves; a fast fill's tokens are pulled from its caller right after
+/// its event, and its `relayer` is only where the filler is repaid (`repaymentAddress`, the
+/// verified SpokePool on Base, 2026-11-29), so a fast fill's sender is anyone but the
+/// SpokePool: the fill is tied to its transfer by its place right before it and its exact
+/// amount.
 fn fill_matches(
     filled: &Filled,
     from: EvmAddress,
     value: TokenAmount,
     pool: &AcrossPool,
 ) -> Result<(), &'static str> {
-    let by = match filled.fill_type {
-        FillType::SlowFill => from == pool.spoke_pool,
-        FillType::FastFill | FillType::ReplacedSlowFill => filled.relayer == word(from),
-    };
-    if !by {
-        return Err("the fill's relayer did not send it");
+    match filled.fill_type {
+        FillType::SlowFill if from != pool.spoke_pool => {
+            return Err("a slow fill's tokens come from the SpokePool");
+        }
+        FillType::FastFill | FillType::ReplacedSlowFill if from == pool.spoke_pool => {
+            return Err("a fast fill's tokens never come from the SpokePool");
+        }
+        _ => {}
     }
     if filled.key.recipient != word(pool.canister)
         || filled.updated_recipient != word(pool.canister)
@@ -433,11 +440,14 @@ pub fn credited(owed: &[(u64, TokenAmount, u64)], amount: TokenAmount) -> Option
 /// stopped for a human), its fill deadline past (Across refunds no deposit before it), and its
 /// deposit within the refund.
 pub fn unread_refundable(payouts: &[EvmPayout], amount: TokenAmount, now_s: u64) -> bool {
+    // a payout whose receipt showed no deposit, stopped for a human, is owed back from its
+    // signed step: a refund that may be its own waits for the human too, never booked as the
+    // canister's surplus (Y5 of the xhigh review, 2026-11-29)
     payouts.iter().any(|payout| {
         payout.reclaim.is_none()
-            && payout.across.as_ref().is_some_and(|out| {
-                out.fill_deadline() <= now_s && out.relay.input_amount <= amount
-            })
+            && payout
+                .across_owed_back()
+                .is_some_and(|(input, deadline)| deadline <= now_s && input <= amount)
     })
 }
 
@@ -447,8 +457,8 @@ pub fn owed_back(payouts: &[EvmPayout]) -> Vec<(u64, TokenAmount, u64)> {
         .iter()
         .filter(|payout| payout.reclaim == Some(types::pool::Reclaim::Pending))
         .filter_map(|payout| {
-            let out = payout.across.as_ref()?;
-            Some((payout.id, out.relay.input_amount, out.fill_deadline()))
+            let (input, deadline) = payout.across_owed_back()?;
+            Some((payout.id, input, deadline))
         })
         .collect()
 }

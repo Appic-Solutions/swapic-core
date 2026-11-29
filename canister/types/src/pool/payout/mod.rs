@@ -557,6 +557,19 @@ impl<'b, C> Decode<'b, C> for Flag {
 crate::storable_as_cbor!(EvmPayout);
 
 impl EvmPayout {
+    /// What Across owes back of this payout's deposit, and after when: the deposit read off
+    /// its receipt; or, for one whose receipt showed no deposit of the canister's (stopped for
+    /// a human), its signed order's own Across step: its whole amount (the step deposits all
+    /// the Runner holds) and the step's fill deadline. None for a payout with no Across step.
+    pub fn across_owed_back(&self) -> Option<(TokenAmount, u64)> {
+        if let Some(out) = &self.across {
+            return Some((out.relay.input_amount, out.fill_deadline()));
+        }
+        let order = crate::swapic::decode_order(&self.order.as_ref()?.order)?;
+        let deadline = crate::swapic::across::fill_deadline_in(&order.steps)?;
+        Some((self.amount?, u64::from(deadline)))
+    }
+
     pub fn new(id: u64, kind: PayoutKind, terms: PayoutTerms, undo: Undo, at: Timestamp) -> Self {
         Self {
             id,

@@ -1825,6 +1825,70 @@ fn an_across_fill_needs_its_source_and_a_refund_leaf_is_an_across_refund() {
     );
 }
 
+/// An Across refund in the same multicall as a stranger's fill (the SpokePool executes fills
+/// and refund leaves together) needs no source and is credited: only a transfer a fill pays
+/// needs one. Before, any fill in the receipt made the refund need a source, the backup
+/// skipped it for good and the watcher's report was refused, so the payout it undoes was never
+/// refunded.
+#[test]
+fn a_refund_beside_a_strangers_fill_needs_no_source() {
+    let leaves: Value =
+        serde_json::from_str(include_str!("../across/samples/bsc_refund_leaves.json")).unwrap();
+    let refunds = Receipt::parse(&leaves["receipt"]).unwrap();
+    let depositor = address("0x144c5fb302dbaa789fc59bbec301169eaa56c5fc");
+    let eth = address("0x2170ed0880ac9a755fd29b2688956bd959f933f8");
+    let spoke_pool = address("0x4e8e101924ede233c13e2d8622dc8aed2872d505");
+    let bsc = PoolChain {
+        chain: ChainId::BSC,
+        usdc: eth,
+        canister: depositor,
+        eco_portal: None,
+        across: Some(crate::pool::across::AcrossPool {
+            chain: ChainId::BSC,
+            spoke_pool,
+            usdc: eth,
+            canister: depositor,
+            origins: vec![],
+        }),
+        ..base()
+    };
+    // ADAPTED: T0's real fill on Arbitrum (to its own recipient), moved to this SpokePool and
+    // put just before the canister's transfer
+    let t0: Value = serde_json::from_str(include_str!(
+        "../../../../types/src/swapic/across/samples/t0_receipts.json"
+    ))
+    .unwrap();
+    let fill_topic = types::swapic::across::topics::filled_relay();
+    let mut fill = Receipt::parse(&t0["fill"])
+        .unwrap()
+        .logs
+        .into_iter()
+        .find(|log| log.topics.first() == Some(&fill_topic))
+        .expect("T0's fill");
+    fill.address = spoke_pool;
+    let canisters = refunds.transfers_of(eth, depositor);
+    let [(transfer, _, _)] = canisters.as_slice() else {
+        panic!("one transfer to the canister");
+    };
+    let index = transfer.index;
+    let mut multicall = refunds.clone();
+    let at = multicall
+        .logs
+        .iter()
+        .position(|log| log.index == index)
+        .unwrap();
+    multicall.logs.insert(at, fill);
+    for (n, log) in multicall.logs.iter_mut().enumerate() {
+        log.index = u64::try_from(n).unwrap();
+    }
+    assert!(!needs_source(&multicall, &bsc));
+    let found = find(&multicall, None, &bsc).unwrap();
+    let [one] = found.as_slice() else {
+        panic!("one transfer to the canister");
+    };
+    assert_eq!(one.proof, Proof::AcrossRefund);
+}
+
 /// D9 in the fold: an Across refund credits the payout Across owes back, its whole deposit,
 /// and the rest is the canister's own surplus on the books; credited once.
 #[test]
@@ -1994,4 +2058,210 @@ fn an_across_deposit_into_the_pool_comes_from_bnb_chain_alone() {
     assert_eq!(across_origins(&config, ChainId::BASE), vec![ChainId::BSC]);
     config.evm_chains.0.get_mut(&ChainId::BSC).unwrap().across = None;
     assert!(across_origins(&config, ChainId::BASE).is_empty());
+}
+
+/// In a transaction that runs several orders (a bundle), a later same-chain order's payout to
+/// the canister never takes an earlier order's fee step of the same value: a `PaidOut`
+/// explains the nearest transfer of its value before it, the one the Runner logged right
+/// before it. Before, the first transfer of the value took it, the earlier order's burn read
+/// as paying no fee, and its arrival was never finished or released.
+#[test]
+fn a_later_orders_payout_never_takes_an_earlier_orders_fee_step() {
+    let usdc = EvmAddress::new([0x83; 20]);
+    let runner = EvmAddress::new([0x7e; 20]);
+    let canister = EvmAddress::new([0x36; 20]);
+    let word = |address: EvmAddress| format!("0x{}", hex::encode(address.to_word()));
+    let transfer = |amount: u64| {
+        serde_json::json!({
+            "address": format!("0x{}", hex::encode(usdc.as_bytes())),
+            "topics": [format!("0x{}", hex::encode(topics::transfer())), word(runner), word(canister)],
+            "data": format!("0x{amount:064x}"),
+        })
+    };
+    let paid_out = |id: u8, amount: u64| {
+        serde_json::json!({
+            "address": format!("0x{}", hex::encode(runner.as_bytes())),
+            "topics": [format!("0x{}", hex::encode(topics::paid_out())),
+                       format!("0x{}", hex::encode([id; 32])), word(canister)],
+            "data": format!("0x{}{amount:064x}", hex::encode(usdc.to_word())),
+        })
+    };
+    // the victim's fee step, then the later order's payout of the same value and its PaidOut
+    let logs = logs_of(&serde_json::json!({
+        "logs": [transfer(150_000), transfer(150_000), paid_out(0x77, 150_000)]
+    }));
+    let read = runner_transfers(&logs, usdc, runner, canister);
+    assert_eq!(
+        read,
+        vec![
+            RunnerTransfer::Fee {
+                index: 0,
+                amount: TokenAmount::from(150_000_u32),
+            },
+            RunnerTransfer::Payout {
+                index: 1,
+                id: [0x77; 32],
+                amount: TokenAmount::from(150_000_u32),
+            },
+        ]
+    );
+}
+
+/// A deposit whose memo names the anonymous principal (2vxsx-fae) as its swap's recipient or
+/// its stake's owner is held with its payer for a refund, never credited: anyone can spend
+/// from that principal's accounts, and its shares could never be withdrawn. Before, it was
+/// credited and paid there.
+#[test]
+fn a_deposit_owned_by_the_anonymous_principal_is_held() {
+    let none = |_: &Address| false;
+    let anonymous = types::pool::IcpAccount {
+        owner: candid::Principal::anonymous(),
+        subaccount: None,
+    };
+    let swap = DepositKind::Swap {
+        recipient: anonymous,
+        token_out: candid::Principal::anonymous(),
+        min_out: 1,
+    };
+    assert!(screened(None, &swap, &none)
+        .is_some_and(|why| why.contains("anonymous principal")));
+    let stake = DepositKind::Stake {
+        owner: PoolAccount::Icp(anonymous),
+    };
+    assert!(screened(None, &stake, &none).is_some());
+    let named = types::pool::IcpAccount {
+        owner: candid::Principal::from_text("rrkah-fqaaa-aaaaa-aaaaq-cai").unwrap(),
+        subaccount: None,
+    };
+    assert_eq!(
+        screened(None, &DepositKind::Stake { owner: PoolAccount::Icp(named) }, &none),
+        None
+    );
+}
+
+/// The finding of 2026-11-29 (item 2): anyone may send the transaction that receives a CCTP
+/// message to the canister, or fills an Across deposit to it, from a contract that also emits
+/// thousands of logs, and its receipt outgrows the read. Its block's logs of the emitters a
+/// proof reads rebuild the receipt instead, proving exactly what the whole receipt proves: a
+/// real fill on Base, among a stranger's logs of the same block and a log a reorg removed.
+/// Before, such an arrival could never be read, and its money sat at the canister unbooked.
+#[test]
+fn a_receipt_too_large_is_rebuilt_from_its_blocks_logs() {
+    let fills: Value =
+        serde_json::from_str(include_str!("../across/samples/bsc_to_base_fill.json")).unwrap();
+    let raw = fills["fill"].clone();
+    let whole = Receipt::parse(&raw).unwrap();
+    let canister = address("0xf3b0042a0a3b6acb78122a6f6ead0f667a18059e");
+    let pool = PoolChain {
+        canister,
+        across: Some(crate::pool::across::AcrossPool {
+            chain: ChainId::BASE,
+            spoke_pool: address("0x09aea4b2242abc8bb4bb78d537a67a245a7bec64"),
+            usdc: address("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"),
+            canister,
+            origins: vec![ChainId::BSC],
+        }),
+        usdc: address("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"),
+        ..base()
+    };
+    let logs = raw["logs"].as_array().unwrap().clone();
+    // a stranger's transaction in the same block, and a log a reorg removed
+    let mut stranger = logs[0].clone();
+    stranger["transactionHash"] = json!(format!("0x{}", "77".repeat(32)));
+    let mut removed = logs[0].clone();
+    removed["removed"] = json!(true);
+    removed["logIndex"] = json!("0x7fff");
+    // the provider's two answers, in the block's order: the transfers to the canister, then
+    // the other emitters' logs
+    let is_transfer = |log: &Value| {
+        log["topics"][0] == json!(format!("0x{}", hex::encode(types::swapic::topics::transfer())))
+    };
+    let transfers: Vec<Value> = logs.iter().filter(|log| is_transfer(log)).cloned().collect();
+    let mut others: Vec<Value> = logs.iter().filter(|log| !is_transfer(log)).cloned().collect();
+    others.insert(0, stranger);
+    others.push(removed);
+    let pages = [Value::Array(transfers), Value::Array(others)];
+    let rebuilt = receipt_from_logs(whole.tx, whole.block, &pages).unwrap();
+    assert_eq!(rebuilt, whole);
+    assert_eq!(find(&rebuilt, None, &pool), find(&whole, None, &pool));
+    // another block's logs are not this transaction's, and a transaction with none there
+    // proves nothing
+    let elsewhere = BlockNumber::new(whole.block.get() + 1);
+    assert!(matches!(
+        receipt_from_logs(whole.tx, elsewhere, &pages),
+        Err(PoolError::BadArrival(_))
+    ));
+    assert!(matches!(
+        receipt_from_logs(TxHash::new([0x55; 32]), whole.block, &pages),
+        Err(PoolError::BadArrival(_))
+    ));
+    // the filters ask exactly the block, each its own page (K11 of the final review: one page
+    // a griefer bloats leaves the others readable): the canister's USDC transfers minted, from
+    // the Runner, from the SpokePool and from anyone, then each emitter's logs
+    let filters = proof_log_filters(&pool, whole.block);
+    let at = format!("0x{:x}", whole.block.get());
+    assert!(filters
+        .iter()
+        .all(|f| f["fromBlock"] == json!(at) && f["toBlock"] == json!(at)));
+    let usdc = pool.usdc.to_string();
+    let senders: Vec<Value> = filters
+        .iter()
+        .filter(|f| f["address"] == json!(usdc))
+        .map(|f| {
+            assert_eq!(f["topics"][2], json!(hex0x(&canister.to_word())));
+            f["topics"][1].clone()
+        })
+        .collect();
+    assert_eq!(
+        senders,
+        [
+            json!(hex0x(&EvmAddress::ZERO.to_word())),
+            json!(hex0x(&pool.runner.to_word())),
+            json!(hex0x(
+                &address("0x09aea4b2242abc8bb4bb78d537a67a245a7bec64").to_word()
+            )),
+            Value::Null,
+        ]
+    );
+    let emitters: Vec<String> = filters
+        .iter()
+        .filter(|f| f["address"] != json!(usdc))
+        .map(|f| f["address"].as_str().unwrap().to_lowercase())
+        .collect();
+    assert_eq!(
+        emitters.len(),
+        3 + usize::from(pool.eco_portal.is_some()) + 1,
+        "the transmitter, the Runner, Swapic, the Portal where Eco is on, the SpokePool"
+    );
+    assert!(emitters.contains(&"0x09aea4b2242abc8bb4bb78d537a67a245a7bec64".to_string()));
+    assert!(emitters.contains(&pool.transmitter.to_string().to_lowercase()));
+}
+
+/// The rebuilt receipt is judged at the depth counted from the block every node agreed on,
+/// as a whole one is: a head no node sees yet answers for now, never a proof.
+#[test]
+fn a_rebuilt_receipt_is_judged_on_the_agreed_header() {
+    let fills: Value =
+        serde_json::from_str(include_str!("../across/samples/bsc_to_base_fill.json")).unwrap();
+    let raw = fills["fill"].clone();
+    let whole = Receipt::parse(&raw).unwrap();
+    let logs = Value::Array(raw["logs"].as_array().unwrap().clone());
+    let head = BlockNumber::new(whole.block.get() + 1_000);
+    let header = |number: BlockNumber| {
+        json!({"number": format!("0x{:x}", number.get()), "hash": "0xab", "timestamp": "0x6ad5e897"})
+    };
+    let pages = [logs.clone(), Value::Array(vec![])];
+    let judged = based_on_logs(
+        whole.tx,
+        whole.block,
+        head,
+        &pages,
+        &header(named_block(head)),
+        &base(),
+    );
+    assert_eq!(judged.map(|receipt| receipt.logs), Ok(whole.logs.clone()));
+    assert!(matches!(
+        based_on_logs(whole.tx, whole.block, head, &pages, &Value::Null, &base()),
+        Err(PoolError::Unavailable(_))
+    ));
 }

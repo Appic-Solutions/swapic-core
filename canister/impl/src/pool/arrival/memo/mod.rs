@@ -153,11 +153,12 @@ pub(crate) fn givens_of(memos: &[Vec<u8>], src_chain: ChainId) -> Vec<Given> {
 /// canister's own read of Base leaves it. A memo read that failed for now records nothing.
 pub(super) async fn read_memo_and_record(
     base_tx: TxHash,
+    block: Option<BlockNumber>,
     source: Option<(ChainId, TxHash)>,
     src_chain: ChainId,
 ) -> Result<Recorded, PoolError> {
     let chain = pool_chain().await?;
-    let base = read_base(&chain, base_tx).await?;
+    let base = read_base_at(&chain, base_tx, block).await?;
     let found = found_in(&chain, &base, source).await?;
     let memos = memos_from_chain(base_tx, &base, &found, &chain, source, &LiveSource).await?;
     pool::require_running()?;

@@ -282,3 +282,51 @@ fn each_order_of_a_transaction_is_judged_alone() {
         Err(FinishError::Source("paid the canister no fee step"))
     );
 }
+
+/// A source receipt past the 32 KiB the canister's own burns need (an order selling through
+/// several pools first) is read once more at the pool reads' cap; one that fits is read once.
+/// Before, the too large answer was the read's end, and that arrival was never finished.
+#[test]
+fn a_large_source_receipt_is_read_again_at_the_larger_cap() {
+    use crate::test_util::block_on;
+    let asked = std::cell::RefCell::new(Vec::new());
+    let read = block_on(growing(|cap| {
+        asked.borrow_mut().push(cap);
+        async move {
+            match cap {
+                crate::tx::MAX_RECEIPT_BYTES_PER_ITEM => {
+                    Err(rpc::RpcError::AnswerTooLarge { cap })
+                }
+                _ => Ok(cap),
+            }
+        }
+    }));
+    assert_eq!(read, Ok(LARGE_SOURCE_RECEIPT_BYTES));
+    assert_eq!(
+        *asked.borrow(),
+        [crate::tx::MAX_RECEIPT_BYTES_PER_ITEM, LARGE_SOURCE_RECEIPT_BYTES]
+    );
+    asked.borrow_mut().clear();
+    let read = block_on(growing(|cap| {
+        asked.borrow_mut().push(cap);
+        async move { Ok::<_, rpc::RpcError>(cap) }
+    }));
+    assert_eq!(read, Ok(crate::tx::MAX_RECEIPT_BYTES_PER_ITEM));
+    assert_eq!(asked.borrow().len(), 1);
+}
+
+/// A zero least network fee in the config still wants a fee step: a burn whose order paid the
+/// canister nothing never proves its fee. Before, a zero row finished it.
+#[test]
+fn a_zero_fee_row_still_wants_a_fee_step() {
+    let message = attested();
+    let chain = base();
+    assert_eq!(
+        proves(&real(), &message, &chain, CANISTER, TokenAmount::ZERO).map(drop),
+        Err(FinishError::Source("paid the canister no fee step"))
+    );
+    assert_eq!(
+        proves(&with_fee(real(), 1), &message, &chain, CANISTER, TokenAmount::ZERO).map(drop),
+        Ok(())
+    );
+}

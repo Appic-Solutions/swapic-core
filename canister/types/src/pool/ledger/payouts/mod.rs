@@ -708,9 +708,8 @@ impl PoolLedger {
             }
             let payout = payout_of(lookup, *id)?;
             let deposit = payout
-                .across
-                .as_ref()
-                .map(|across| across.relay.input_amount)
+                .across_owed_back()
+                .map(|(input, _)| input)
                 .ok_or_else(|| not_from("AcrossRefunded", &payout))?;
             if payout.reclaim != Some(Reclaim::Pending) || !lines.across_owed.contains(id) {
                 return Err(not_from("AcrossRefunded", &payout));
@@ -764,6 +763,18 @@ impl PoolLedger {
                         ))?;
                     }
                     PayoutResolution::Refund => {
+                        // its USDC out on Across: owed back as an unfilled one is, so Across's
+                        // refund is credited to it. One whose receipt showed no deposit is owed
+                        // back from its signed order's own Across step; with no such step to
+                        // read, Across's refund could never be named for it, and the pool
+                        // would count it out for good while the user has their money back
+                        if on_across(&self.lines(), &payout) && payout.across_owed_back().is_none()
+                        {
+                            return Err(PoolStepError::Terms(
+                                "an Across payout whose deposit cannot be read is not \
+                                 refunded: MarkPaid once its fill is found",
+                            ));
+                        }
                         // the lines fell with its withdrawal, and only proof brings them up:
                         // a refund now would pay from stakers
                         if payout.ck.is_some_and(|ck| ck.refund_barred()) {

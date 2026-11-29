@@ -445,6 +445,8 @@ pub async fn sign_held(
     crate::gas::ensure_fresh(chain_id)
         .await
         .map_err(|failure| PoolError::Unavailable(format!("the gas price: {failure:?}")))?;
+    // a halt or a pause that landed while the gas was read stops the signature
+    crate::pool::require_pool_open()?;
     let config = crate::storage::config::get();
     let swapic_address = config
         .evm_chains

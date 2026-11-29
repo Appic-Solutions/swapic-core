@@ -117,7 +117,7 @@ pub async fn note(
             ))
         }
     }
-    let found = arrival::read_found(base_tx, source).await?;
+    let found = arrival::read_found(base_tx, None, source).await?;
     // after the last read: the credited set and the append are in this one message
     pool::require_running()?;
     let now = now();

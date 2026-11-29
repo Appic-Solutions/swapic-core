@@ -195,6 +195,9 @@ pub enum Next {
     /// ICP to Base by Eco, past its route's deadline with no arrival: read the destination
     /// Portal (never filled?) and the source's reward (refunded to the canister?).
     Unfilled,
+    /// Its signed order reverted and its deadline passed: read at an agreed block past the
+    /// deadline whether it ran, and route afresh when it did not (it never can again).
+    Expired,
     Stuck(String),
 }
 
@@ -249,11 +252,16 @@ pub fn next(item: &Move, now: Timestamp, in_flight: bool, fill_wait: Duration) -
             let again = item.tx_hash.is_some();
             if now.as_secs().get().saturating_add(SIGN_MARGIN_S) >= deadline {
                 // an order never signed can never run, so a fresh one takes its place; a signed
-                // one may have run, and a human decides
-                return if again {
-                    Next::Stuck("its order's deadline passed before it ran".to_string())
-                } else {
-                    Next::Route
+                // one that reverted is read past its deadline, and routed afresh once it did
+                // not run; one whose revert carries no block cannot be read, and a human
+                // decides. Before, every reverted one stopped for good past its deadline,
+                // its only other exit writing its amount off while the USDC sat at the canister
+                return match (again, item.reverted_block) {
+                    (false, _) => Next::Route,
+                    (true, Some(_)) => Next::Expired,
+                    (true, None) => {
+                        Next::Stuck("its order's deadline passed before it ran".to_string())
+                    }
                 };
             }
             // whether a reverted order ran is read only at or after the block it reverted
@@ -376,7 +384,51 @@ async fn act(item: &Move, step: Next, now: Timestamp) -> Result<(), String> {
         Next::Sweep => sweep(&Live, item, &ctx).await,
         Next::Resweep => resweep(&Live, item, &ctx).await,
         Next::Unfilled => unfilled(item, &ctx).await,
+        Next::Expired => expired(item, now).await,
     }
+}
+
+/// The step of a move whose signed order reverted and whose deadline passed, from whether
+/// Swapic ran it, read at an agreed block (`ran`): never, and it routes again; it did, and a
+/// human decides; not read now, ask again. None before a block past its deadline is agreed
+/// on (`fill_wait`): one read earlier could miss a run after it.
+pub fn expired_step(id: u64, ran: Result<bool, String>) -> Result<PoolStep, String> {
+    match ran {
+        Ok(false) => Ok(PoolStep::MoveUnfilled { id }),
+        Ok(true) => Ok(PoolStep::MoveStuck {
+            id,
+            why: "its reverted order ran after all".to_string(),
+        }),
+        Err(why) => Err(format!("Swapic's record of the order was not read: {why}")),
+    }
+}
+
+/// [`Next::Expired`]: once a block past the order's deadline is agreed on, whether Swapic ran
+/// it, at a block at or after its revert.
+async fn expired(item: &Move, now: Timestamp) -> Result<(), String> {
+    let pool_chain = config::get()
+        .pool_chain
+        .ok_or("no pool chain is configured")?;
+    let chain = order_chain(item, pool_chain);
+    let pinned = item.order.as_ref().ok_or("the move pinned no order")?;
+    let after = item
+        .reverted_block
+        .ok_or("its order reverted in no recorded block")?;
+    let past = pinned
+        .deadline_s
+        .saturating_add(crate::agreed::fill_wait_on(chain).as_secs());
+    if now.as_secs().get() <= past {
+        return Ok(());
+    }
+    let ran = crate::agreed::ran(chain, pinned.order_id, after).await;
+    let step = expired_step(item.id, ran)?;
+    if matches!(step, PoolStep::MoveUnfilled { .. }) {
+        pool::log(&format!(
+            "rebalance: move {}'s reverted order expired unrun: routed again",
+            item.id
+        ));
+    }
+    record(step, now)
 }
 
 /// The settings, the pool chain and the canister's address, as a step needs them.
@@ -602,6 +654,23 @@ async fn gas_in_hand(chain: ChainId, action: GasAction) -> Result<(), String> {
         .map_err(|failure| format!("the gas price: {failure:?}"))
 }
 
+/// A halt, a controller's pause or a shortfall's latch: what can land while a move's calls are
+/// out, and stops the next one that moves money.
+fn landed_stop() -> Option<String> {
+    if crate::storage::halt::is_halted() {
+        return Some("the canister is halted".to_string());
+    }
+    let meta = read_state(|state| state.meta());
+    if meta.pool_paused_at.is_some() || meta.pool_paused_by.is_some() {
+        return Some("the pool is paused".to_string());
+    }
+    // the ICP pocket's own latch, which its hourly check records in a message of its own
+    if pool_store::ledger().icp_shortfall_at.is_some() {
+        return Some("the ICP pocket is latched short".to_string());
+    }
+    None
+}
+
 /// Signs `run(order)` of the pinned order on its chain, the canister the payer, against its
 /// standing allowance to Swapic there. After a revert only once Swapic says it did not run:
 /// a reorg may have turned the revert into a run, and then it never runs again.
@@ -612,6 +681,10 @@ async fn sign(item: &Move, again: bool) -> Result<(), String> {
     let chain = order_chain(item, pool_chain);
     let pinned = item.order.clone().ok_or("the move pinned no order")?;
     gas_in_hand(chain, GasAction::PoolMove).await?;
+    // a halt or a pause that landed while the gas was read stops the signature
+    if let Some(reason) = pool::pool_closed() {
+        return Err(format!("the pool is closed: {reason}"));
+    }
     if again {
         // `next` holds a revert with no block for a human before it is signed again
         let after = item
@@ -744,7 +817,8 @@ pub async fn withdraw(calls: &impl IcpCalls, item: &Move, ctx: &Ctx) -> Result<(
             .await
         {
             Ok(()) => {}
-            Err(CallError::Refused(why)) => {
+            // refused, or never sent: nothing approved, the move is refused and tries again
+            Err(CallError::Refused(why) | CallError::NotSent(why)) => {
                 return refused(
                     format!("the ckUSDC approval was refused: {why}"),
                     TokenAmount::ZERO,
@@ -757,13 +831,21 @@ pub async fn withdraw(calls: &impl IcpCalls, item: &Move, ctx: &Ctx) -> Result<(
     // the same account is their gas-price cap, which a standing one would lift
     match calls.approve(cketh, minter, gas, dedup).await {
         Ok(()) => {}
-        Err(CallError::Refused(why)) => {
+        Err(CallError::Refused(why) | CallError::NotSent(why)) => {
             return refused(
                 format!("the ckETH approval was refused: {why}"),
                 booked(usdc_low),
             )
         }
         Err(error) => return Err(format!("the ckETH approval: {error}")),
+    }
+    // a halt or a pause that landed while the reads and approvals above were out stops the
+    // call that burns: the approvals moved nothing (the rest of the pool's guard was read
+    // before the move began, and nothing above changes it)
+    if let Some(reason) = landed_stop() {
+        // nothing burned: refused as the minter's own refusal is, back to wait
+        refused(format!("not asked of the minter: {reason}"), booked(usdc_low))?;
+        return Err(reason);
     }
     let recipient = ctx.canister.to_string();
     match calls
@@ -789,6 +871,11 @@ pub async fn withdraw(calls: &impl IcpCalls, item: &Move, ctx: &Ctx) -> Result<(
             }
             pool::log(&format!("ALERT: rebalance move {} stopped: {why}", item.id));
             record(PoolStep::MoveStuck { id: item.id, why }, ctx.now)
+        }
+        // never reached the minter: nothing burned, refused and tried again (never stopped as
+        // a minter's answer lost)
+        Err(ic::WithdrawFailure::NotSent(why)) => {
+            refused(format!("the minter's call was never sent: {why}"), booked(usdc_low))
         }
         Err(ic::WithdrawFailure::Unknown(why)) => Err(format!("the minter's call: {why}")),
     }
@@ -1216,6 +1303,8 @@ pub async fn resweep(calls: &impl IcpCalls, item: &Move, ctx: &Ctx) -> Result<()
             ctx.now,
         ),
         Err(CallError::Unknown(why)) => Err(format!("the sweep's answer was lost: {why}")),
+        // never sent: nothing moved, asked again
+        Err(CallError::NotSent(why)) => Err(format!("the sweep was never sent: {why}")),
         Err(error) => record(
             PoolStep::MoveStuck {
                 id: item.id,
