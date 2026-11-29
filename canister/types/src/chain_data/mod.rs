@@ -226,8 +226,14 @@ impl Fees {
         if ceiling.max_fee < floor.max_fee {
             return None;
         }
+        // a zero doubles to zero, and a node that wants each fee raised refuses it: a zero
+        // one is raised to one wei
         let bump = |old: WeiPerGas, floor: WeiPerGas, cap: WeiPerGas| {
-            old.checked_mul(2_u8).unwrap_or(cap).max(floor).min(cap)
+            old.checked_mul(2_u8)
+                .unwrap_or(cap)
+                .max(WeiPerGas::from(1_u8))
+                .max(floor)
+                .min(cap)
         };
         let bumped = Self {
             max_fee: bump(self.max_fee, floor.max_fee, ceiling.max_fee),

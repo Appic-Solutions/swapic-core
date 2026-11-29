@@ -123,6 +123,23 @@ fn no_replacement_is_bid_below_the_floor() {
     );
 }
 
+/// A zero tip doubles to zero, and a node that wants each fee raised (the geth rule) refuses
+/// the replacement: it is raised to one wei, the fee cap doubled as ever. Before, a
+/// transaction signed with a zero tip on a chain asking none could never be replaced.
+#[test]
+fn a_zero_tip_is_raised_on_a_replacement() {
+    let gwei = |n: u64| WeiPerGas::from(n * 1_000_000_000);
+    let old = Fees::new(gwei(1), WeiPerGas::ZERO).unwrap();
+    let floor = Fees::new(gwei(1), WeiPerGas::ZERO).unwrap();
+    let ceiling = Fees::new(gwei(10), gwei(1)).unwrap();
+    let bumped = old.bumped(floor, ceiling).unwrap();
+    assert_eq!(bumped.max_fee(), gwei(2));
+    assert_eq!(bumped.max_priority_fee(), WeiPerGas::from(1_u8));
+    // a ceiling that allows no tip keeps none
+    let no_tip = Fees::new(gwei(10), WeiPerGas::ZERO).unwrap();
+    assert_eq!(old.bumped(floor, no_tip).unwrap().max_priority_fee(), WeiPerGas::ZERO);
+}
+
 /// BNB Chain's base fee is 0: a zero tip is held to 0.1 gwei there, and nowhere else.
 #[test]
 fn a_reading_holds_the_least_tip_on_bnb_chain_only() {
