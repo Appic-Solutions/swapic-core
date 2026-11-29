@@ -15,6 +15,10 @@
 mod tests;
 
 use crate::pool::icp_swap::{check_payout_terms, MIN_DEADLINE};
+
+/// The latest an EVM withdrawal's payout may be due: past the quoter's longest wait for a
+/// queued one (a day), never open for good.
+pub const MAX_DEADLINE: std::time::Duration = std::time::Duration::from_secs(7 * 86_400);
 use crate::relay::{recover_as, Verifier};
 use crate::state::{State, Store};
 use candid::Nat;
@@ -107,16 +111,43 @@ pub fn plan<S: Store>(
     if request.payout.deadline < earliest {
         return Err(PoolError::Expired);
     }
+    // a deadline no order can pay by would hold the withdrawal's USDC and burned shares, and
+    // relist it every order wait, for good (the quoter gives a queued one a day at most)
+    let latest = now
+        .checked_add(MAX_DEADLINE)
+        .unwrap_or(Timestamp::from_nanos(u64::MAX));
+    if request.payout.deadline > latest {
+        return Err(PoolError::NotAllowed(format!(
+            "the deadline is more than {} days away",
+            MAX_DEADLINE.as_secs() / 86_400
+        )));
+    }
     if sanctioned(&Address::from(request.staker)) {
         return Err(PoolError::Sanctioned(
             "the staker is sanctioned".to_string(),
         ));
     }
     let ledger = state.pool();
-    ledger
+    let settings = ledger
         .settings
         .as_ref()
         .ok_or_else(|| PoolError::Closed("the pool has no settings".to_string()))?;
+    // as many open withdrawals per staker as open registrations per payer: a staker's many
+    // tiny withdrawals never crowd the queue and the log
+    let open = state
+        .store()
+        .pool_payouts()
+        .iter()
+        .filter(|(_, payout)| {
+            matches!(&payout.kind, PayoutKind::Withdrawal(w) if w.staker == request.staker)
+                && !payout.status.is_final()
+        })
+        .count();
+    if open >= settings.max_open_per_payer as usize {
+        return Err(PoolError::NotAllowed(format!(
+            "the staker has {open} withdrawals open, the most at once"
+        )));
+    }
     let payouts = ledger
         .lines()
         .settings

@@ -394,3 +394,33 @@ fn a_full_exit_still_works_with_a_pool_fee() {
         assert_eq!(plan.withdrawal.burned, owned);
     });
 }
+
+/// A withdrawal due further off than any order could need is refused, and one staker holds at
+/// most `max_open_per_payer` withdrawals open at once. Before, a deadline of `u64::MAX` kept
+/// a withdrawal waiting for good, and a staker's many tiny ones crowded the queue and the log.
+#[test]
+fn a_far_deadline_or_one_withdrawal_too_many_is_refused() {
+    on_fresh_memory(|| {
+        crate::storage::init();
+        pool();
+        let mut far = request(10, 1);
+        far.payout.deadline = at(10).checked_add(MAX_DEADLINE).unwrap();
+        assert!(planned(&far, &signed(&far, &key())).is_ok(), "at the cap");
+        far.payout.deadline = Timestamp::from_nanos(u64::MAX);
+        assert!(matches!(
+            planned(&far, &signed(&far, &key())),
+            Err(PoolError::NotAllowed(why)) if why.contains("days away")
+        ));
+        let most = ledger().settings.unwrap().max_open_per_payer as u64;
+        for nonce in 1..=most {
+            let open = request(10, nonce);
+            let planned = planned(&open, &signed(&open, &key())).unwrap();
+            record(planned, open.payout, at(10));
+        }
+        let one_more = request(10, most + 1);
+        assert!(matches!(
+            planned(&one_more, &signed(&one_more, &key())),
+            Err(PoolError::NotAllowed(why)) if why.contains("withdrawals open")
+        ));
+    });
+}

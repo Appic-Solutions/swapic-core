@@ -398,7 +398,7 @@ pub struct PoolSettings {
     /// How long past `expires_at` an arrival is still credited.
     #[n(5)]
     pub deposit_grace: Duration,
-    /// Open registrations per `src_payer`, and per owner.
+    /// Open registrations per `src_payer`, and per owner; open EVM withdrawals per staker.
     #[n(6)]
     pub max_open_per_payer: u32,
     /// The most of the ICP pocket held for open swaps at once.
