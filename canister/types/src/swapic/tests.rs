@@ -855,3 +855,17 @@ fn finish_message_refuses_what_does_not_read() {
     long.extend_from_slice(&U256::from(1_000u32).to_be_bytes::<32>());
     assert_eq!(finish_message(&long), None);
 }
+
+/// A relay's `runFor` reads back as its order with the integrator's suffix after it, as an
+/// Across relay is signed (Solidity ignores trailing calldata): what the canister's fee cap
+/// reads.
+#[test]
+fn run_for_reads_back_with_a_suffix_after_it() {
+    let order = golden();
+    let auth = GaslessAuth::default();
+    let mut data = run_for_calldata(&order, &auth);
+    assert_eq!(order_of_run_for(&data), Some(order.clone()));
+    data.extend_from_slice(&crate::swapic::across::integrator_suffix(0x002a));
+    assert_eq!(order_of_run_for(&data), Some(order));
+    assert_eq!(order_of_run_for(&[0x11; 100]), None);
+}

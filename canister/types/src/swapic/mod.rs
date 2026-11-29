@@ -729,15 +729,24 @@ pub fn allowance_calldata(owner: EvmAddress, spender: EvmAddress) -> Vec<u8> {
 }
 
 /// `Swapic.runFor(order, auth)`: the canister's relay of a gasless order.
-/// The order a `runFor(order, auth)` call carries, decoded canonically: none for calldata of
-/// any other call.
+/// The order a `runFor(order, auth)` call carries, decoded canonically, an Across relay's
+/// integrator suffix after it left out (Solidity ignores trailing calldata,
+/// `across::integrator_suffix`): none for calldata of any other call.
 pub fn order_of_run_for(calldata: &[u8]) -> Option<Order> {
     if calldata.get(..4) != Some(selectors::RUN_FOR.as_slice()) {
         return None;
     }
-    runForCall::abi_decode_with_config(calldata, strict())
-        .ok()
-        .map(|call| call.order)
+    let decode = |data: &[u8]| {
+        runForCall::abi_decode_with_config(data, strict())
+            .ok()
+            .map(|call| call.order)
+    };
+    decode(calldata).or_else(|| {
+        let cut = calldata.len().checked_sub(5)?;
+        (calldata.get(cut..cut + 3) == Some([0x1d, 0xc0, 0xde].as_slice()))
+            .then(|| decode(&calldata[..cut]))
+            .flatten()
+    })
 }
 
 pub fn run_for_calldata(order: &Order, auth: &GaslessAuth) -> Vec<u8> {
