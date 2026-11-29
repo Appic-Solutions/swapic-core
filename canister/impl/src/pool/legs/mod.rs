@@ -325,8 +325,23 @@ async fn run_beside_with(
             )?;
             Ok(LegEnd::Out(out))
         }
-        // refused, or never sent: the deposit never reached the pool
-        Err(CallError::Refused(why) | CallError::NotSent(why)) => {
+        // never sent: it never reached the pool, undone at no cost at once, with no read of
+        // the pool (which a canister that cannot send now would fail too, and leave the
+        // begun leg unknown on the next pass)
+        Err(CallError::NotSent(why)) => {
+            record(
+                PoolStep::SwapUndone {
+                    r#ref: spec.id,
+                    cost: TokenAmount::ZERO,
+                    withdrawn: TokenAmount::ZERO,
+                    leg: spec.leg,
+                },
+                clock(),
+            )?;
+            Ok(LegEnd::NotDone(format!("the swap was never sent: {why}")))
+        }
+        // refused: its deposit may sit in the pool, read as a refused one
+        Err(CallError::Refused(why)) => {
             settle(ledgers, spec, Some(before), Some(why), clock).await
         }
         Err(_) => settle(ledgers, spec, Some(before), None, clock).await,

@@ -1260,6 +1260,10 @@ fn a_swap_never_sent_is_undone_at_no_cost() {
         fake.quote.set(Some(TokenAmount::from(8_000_u32)));
         fake.swap_not_sent.set(true);
         block_on(drive_deposit(&fake, r#ref, clock, &open_pool)).unwrap();
+        // undone with no read of the pool after the send failed (K5 of the final review: a
+        // canister that cannot send fails that read too, and the begun leg was left unknown)
+        let reads = fake.calls.borrow().iter().filter(|call| *call == "unused").count();
+        assert_eq!(reads, 1, "only the read before the swap: {:?}", fake.calls.borrow());
         assert_eq!(fake.transfers(), vec![(ckusdc(), account(1), less(99, 2))]);
         let paid = deposit(&r#ref).unwrap();
         assert_eq!(paid.status, DepositStatus::Paid);

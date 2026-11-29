@@ -1677,9 +1677,28 @@ async fn swap_leg(
             )?;
             Ok((out, send))
         }
-        // the read just made, not the payout as it was before `SwapBegun`; a swap never sent
-        // never reached the pool, as a refused one
-        Err(CallError::Refused(why) | CallError::NotSent(why)) => {
+        // a swap never sent never reached the pool: undone at no cost at once, with no read
+        // of the pool (which a canister that cannot send now would fail too, and leave the
+        // begun leg unknown on the next pass)
+        Err(CallError::NotSent(why)) => {
+            record(
+                PoolStep::SwapUndone {
+                    r#ref: payout.id,
+                    cost: TokenAmount::ZERO,
+                    withdrawn: TokenAmount::ZERO,
+                    leg: None,
+                },
+                clock(),
+            )?;
+            fall_back(
+                payout,
+                leg,
+                format!("the swap was never sent: {why}"),
+                clock(),
+            )
+        }
+        // the read just made, not the payout as it was before `SwapBegun`
+        Err(CallError::Refused(why)) => {
             settle(
                 ledgers,
                 settings,
