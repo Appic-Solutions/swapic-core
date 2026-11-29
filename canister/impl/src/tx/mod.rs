@@ -735,6 +735,23 @@ pub async fn create_and_send_with(
 /// Fixed by the EVM itself, so no config knob can move it.
 const CANCEL_GAS_LIMIT: u64 = 21_000;
 
+/// The headroom over a chain's own estimate of a cancel: Arbitrum's covers its L1 data at
+/// the price of the moment, which may rise before the cancel lands.
+const CANCEL_GAS_HEADROOM_PCT: u64 = 150;
+
+/// What a cancel's self-transfer is signed with, from the chain's own estimate of it (none
+/// where it was not read): an L2 whose gas carries its L1 data refuses the 21,000 of a plain
+/// transfer as too low (Arbitrum estimated 21,314 on 2026-11-29), and every replacement
+/// keeps the limit, so the nonce and every later one would never mine. The estimate with
+/// headroom, never under 21,000.
+pub(crate) fn cancel_gas_of(estimate: Option<u64>) -> u64 {
+    estimate
+        .map_or(CANCEL_GAS_LIMIT, |gas| {
+            gas.saturating_mul(CANCEL_GAS_HEADROOM_PCT) / 100
+        })
+        .max(CANCEL_GAS_LIMIT)
+}
+
 /// Spends every nonce that was handed out and never signed for, with a zero-value transfer
 /// from this canister's address to itself at that exact number (rule A5).
 ///
@@ -773,9 +790,9 @@ pub async fn cancel_stranded() {
 /// What a cancel on `chain_id` pays at `now`: the same door every other send is priced
 /// through, so it carries the same ceilings, and a bad or aged reading refuses it rather
 /// than putting a stale or a huge fee on the chain.
-fn cancel_fees(chain_id: ChainId, now: Timestamp) -> Result<Fees, TxError> {
+fn cancel_fees(chain_id: ChainId, now: Timestamp, gas: GasAmount) -> Result<Fees, TxError> {
     let fees = fees(chain_id, now)?;
-    affordable(chain_id, fees, GasAmount::from(CANCEL_GAS_LIMIT))?;
+    affordable(chain_id, fees, gas)?;
     Ok(fees)
 }
 
@@ -794,12 +811,18 @@ async fn cancel(key: NonceKey) {
     if crate::gas::ensure_fresh(chain_id).await.is_err() {
         return;
     }
-    let now = Timestamp::from_nanos(ic_cdk::api::time());
-    let gas_limit = GasAmount::from(CANCEL_GAS_LIMIT);
-    let Ok(fees) = cancel_fees(chain_id, now) else {
+    let Ok(mine) = ecdsa::canister_address().await else {
         return;
     };
-    let Ok(mine) = ecdsa::canister_address().await else {
+    // the chain's own estimate of the self-transfer, read before the clock and the fees so
+    // they never age over it
+    let estimate = crate::evm_reads::simulate_and_estimate(chain_id, mine, mine, &[])
+        .await
+        .ok()
+        .and_then(|(_, estimate)| estimate);
+    let gas_limit = GasAmount::from(cancel_gas_of(estimate));
+    let now = Timestamp::from_nanos(ic_cdk::api::time());
+    let Ok(fees) = cancel_fees(chain_id, now, gas_limit) else {
         return;
     };
     // the fold may have moved while the address was being read: a signed record that arrived
