@@ -133,8 +133,11 @@ fn a_fill_that_is_not_the_transfers_is_held() {
     );
 }
 
+/// A fast fill's `relayer` is where its filler is repaid, and its tokens come from the fill's
+/// caller (the verified SpokePool on Base): a relayer paying from a hot wallet and repaid to a
+/// treasury still fills the deposit. Before, the canister held the fill as an orphan.
 #[test]
-fn a_transfer_another_sent_after_the_fill_is_not_the_fills() {
+fn a_fill_paid_from_another_address_than_its_repayment_is_the_fills() {
     // ADAPTED: the transfer's sender is someone else than the fill's relayer
     let mut raw = fills()["fill"].clone();
     for log in raw["logs"].as_array_mut().unwrap() {
@@ -142,10 +145,10 @@ fn a_transfer_another_sent_after_the_fill_is_not_the_fills() {
             log["topics"][1] = json!(format!("0x{}{}", "0".repeat(24), "77".repeat(20)));
         }
     }
-    assert_eq!(
-        explained(&receipt(&raw), &base_pool()),
-        Explained::Mismatch("the fill's relayer did not send it")
-    );
+    let Explained::Fill(filled) = explained(&receipt(&raw), &base_pool()) else {
+        panic!("the fill explains the transfer its caller paid");
+    };
+    assert_eq!(filled.relayer, word(address(RELAYER)));
 }
 
 #[test]
@@ -259,7 +262,15 @@ fn a_slow_fill_comes_from_the_spoke_pool() {
     raw["logs"][0]["data"] = json!(format!("0x{}", hex::encode(&data)));
     assert_eq!(
         explained(&receipt(&raw), &pool),
-        Explained::Mismatch("the fill's relayer did not send it")
+        Explained::Mismatch("a fast fill's tokens never come from the SpokePool")
+    );
+    // and a slow fill's never from anyone else
+    data[last] = 2;
+    raw["logs"][0]["data"] = json!(format!("0x{}", hex::encode(&data)));
+    raw["logs"][1]["topics"][1] = json!(format!("0x{}{}", "0".repeat(24), "77".repeat(20)));
+    assert_eq!(
+        explained(&receipt(&raw), &pool),
+        Explained::Mismatch("a slow fill's tokens come from the SpokePool")
     );
 }
 
@@ -360,7 +371,7 @@ fn an_unrelated_fill_before_a_refund_does_not_hold_it() {
     let stranger = address("0x7777777777777777777777777777777777777777");
     assert_eq!(
         explain(&multicall.logs, index, stranger, value, &pool, &mut Vec::new()),
-        Explained::Mismatch("the fill's relayer did not send it")
+        Explained::Mismatch("the fill is not to the canister")
     );
 }
 
