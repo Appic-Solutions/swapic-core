@@ -2042,3 +2042,35 @@ fn a_later_orders_payout_never_takes_an_earlier_orders_fee_step() {
         ]
     );
 }
+
+/// A deposit whose memo names the anonymous principal (2vxsx-fae) as its swap's recipient or
+/// its stake's owner is held with its payer for a refund, never credited: anyone can spend
+/// from that principal's accounts, and its shares could never be withdrawn. Before, it was
+/// credited and paid there.
+#[test]
+fn a_deposit_owned_by_the_anonymous_principal_is_held() {
+    let none = |_: &Address| false;
+    let anonymous = types::pool::IcpAccount {
+        owner: candid::Principal::anonymous(),
+        subaccount: None,
+    };
+    let swap = DepositKind::Swap {
+        recipient: anonymous,
+        token_out: candid::Principal::anonymous(),
+        min_out: 1,
+    };
+    assert!(screened(None, &swap, &none)
+        .is_some_and(|why| why.contains("anonymous principal")));
+    let stake = DepositKind::Stake {
+        owner: PoolAccount::Icp(anonymous),
+    };
+    assert!(screened(None, &stake, &none).is_some());
+    let named = types::pool::IcpAccount {
+        owner: candid::Principal::from_text("rrkah-fqaaa-aaaaa-aaaaq-cai").unwrap(),
+        subaccount: None,
+    };
+    assert_eq!(
+        screened(None, &DepositKind::Stake { owner: PoolAccount::Icp(named) }, &none),
+        None
+    );
+}

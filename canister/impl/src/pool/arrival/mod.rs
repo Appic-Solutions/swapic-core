@@ -827,6 +827,12 @@ fn screened(
     if payer.is_some_and(|payer| sanctioned(&Address::from(payer))) {
         return Some("the payer is sanctioned");
     }
+    // anyone can spend from the anonymous principal's accounts, and its shares can never be
+    // withdrawn: held with its payer for a refund, as every ICP door refuses it (audit C4)
+    if matches!(kind.owner(), PoolAccount::Icp(account) if account.owner == candid::Principal::anonymous())
+    {
+        return Some("the owner is the anonymous principal, which anyone can spend from");
+    }
     let owner = match kind.owner() {
         PoolAccount::Evm(address) => Some(Address::from(address)),
         PoolAccount::Icp(account) => account.owner.to_text().parse::<Address>().ok(),
