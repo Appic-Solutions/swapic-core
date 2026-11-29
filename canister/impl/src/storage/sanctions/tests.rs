@@ -101,3 +101,26 @@ fn the_set_refuses_to_grow_past_its_cap_and_writes_nothing_of_the_call_that_woul
         assert!(is_sanctioned(&over));
     });
 }
+
+/// Any spelling of an EVM address's bytes is the one entry: a checksum that does not hold, a
+/// `0X` prefix, spaces around it. Before, each was held as it came and screened nothing.
+#[test]
+fn an_evm_address_in_any_spelling_is_the_one_entry() {
+    on_fresh_memory(|| {
+        init();
+        let lower = address("0x833589fcd6edb6e08f4c7c32d4f71b54bda02913");
+        for spelling in [
+            "0x833589FCd6eDb6E08f4c7C32D4f71b54bdA02913",
+            "0X833589FCD6EDB6E08F4C7C32D4F71B54BDA02913",
+            " 0x833589fcd6edb6e08f4c7c32d4f71b54bda02913\n",
+        ] {
+            assert_eq!(apply(&[address(spelling)], &[]), Ok(1), "{spelling:?}");
+            assert!(is_sanctioned(&lower), "{spelling:?}");
+            assert_eq!(apply(&[], std::slice::from_ref(&lower)), Ok(0), "{spelling:?}");
+        }
+        // a base58 address keeps its case, less the spaces around it
+        let solana = address("7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU");
+        assert_eq!(apply(&[address(" 7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU ")], &[]), Ok(1));
+        assert!(is_sanctioned(&solana));
+    });
+}
