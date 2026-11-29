@@ -654,6 +654,19 @@ async fn gas_in_hand(chain: ChainId, action: GasAction) -> Result<(), String> {
         .map_err(|failure| format!("the gas price: {failure:?}"))
 }
 
+/// A halt, a controller's pause or a shortfall's latch: what can land while a move's calls are
+/// out, and stops the next one that moves money.
+fn landed_stop() -> Option<String> {
+    if crate::storage::halt::is_halted() {
+        return Some("the canister is halted".to_string());
+    }
+    let meta = read_state(|state| state.meta());
+    if meta.pool_paused_at.is_some() || meta.pool_paused_by.is_some() {
+        return Some("the pool is paused".to_string());
+    }
+    None
+}
+
 /// Signs `run(order)` of the pinned order on its chain, the canister the payer, against its
 /// standing allowance to Swapic there. After a revert only once Swapic says it did not run:
 /// a reorg may have turned the revert into a run, and then it never runs again.
@@ -664,6 +677,10 @@ async fn sign(item: &Move, again: bool) -> Result<(), String> {
     let chain = order_chain(item, pool_chain);
     let pinned = item.order.clone().ok_or("the move pinned no order")?;
     gas_in_hand(chain, GasAction::PoolMove).await?;
+    // a halt or a pause that landed while the gas was read stops the signature
+    if let Some(reason) = pool::pool_closed() {
+        return Err(format!("the pool is closed: {reason}"));
+    }
     if again {
         // `next` holds a revert with no block for a human before it is signed again
         let after = item
@@ -817,6 +834,14 @@ pub async fn withdraw(calls: &impl IcpCalls, item: &Move, ctx: &Ctx) -> Result<(
             )
         }
         Err(error) => return Err(format!("the ckETH approval: {error}")),
+    }
+    // a halt or a pause that landed while the reads and approvals above were out stops the
+    // call that burns: the approvals moved nothing (the rest of the pool's guard was read
+    // before the move began, and nothing above changes it)
+    if let Some(reason) = landed_stop() {
+        // nothing burned: refused as the minter's own refusal is, back to wait
+        refused(format!("not asked of the minter: {reason}"), booked(usdc_low))?;
+        return Err(reason);
     }
     let recipient = ctx.canister.to_string();
     match calls

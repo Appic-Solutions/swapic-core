@@ -272,6 +272,8 @@ struct Fake {
     landed: Option<Result<TransferRead, String>>,
     /// What the minter may still pull on either ledger (none: approved again).
     allowance: Nat,
+    /// A halt lands while an approval is out.
+    halts_on_approve: bool,
 }
 
 impl IcpCalls for Fake {
@@ -305,6 +307,9 @@ impl IcpCalls for Fake {
             dedup.memo,
             dedup.created_at_nanos,
         ));
+        if self.halts_on_approve {
+            crate::storage::halt::set_halted(true);
+        }
         Ok(())
     }
 
@@ -1260,4 +1265,28 @@ fn a_move_that_took_all_of_free_never_loses_the_minters_answer() {
             assert_eq!(ledger().moves().cost, TokenAmount::ZERO);
         });
     }
+}
+
+/// C18 of the review (2026-11-29): a halt that lands while the minter's approvals are out
+/// stops the withdrawal before the call that burns the ckUSDC, and the move waits. Before, the
+/// call went on.
+#[test]
+fn a_halt_during_the_approvals_stops_the_withdrawal() {
+    on_fresh_memory(|| {
+        let id = pool_with_move(MoveDirection::IcpToBase, usdc(1_000), TokenAmount::ZERO);
+        let halting = Fake {
+            balance: Nat::from(30_000_000_000_000_u64),
+            withdraw: Some(Ok(5)),
+            halts_on_approve: true,
+            ..Fake::default()
+        };
+        let item = super::super::item(id).unwrap();
+        assert!(block_on(withdraw(&halting, &item, &ctx())).is_err());
+        assert!(!halting
+            .asked
+            .borrow()
+            .iter()
+            .any(|asked| matches!(asked, Asked::Withdraw(..))));
+        assert_eq!(super::super::item(id).unwrap().status, MoveStatus::Open);
+    });
 }
