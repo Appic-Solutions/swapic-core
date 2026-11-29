@@ -40,11 +40,14 @@ pub(super) async fn push_again(entry: &OutboxEntry, chain_id: ChainId, now: Time
     rebroadcast(entry, now);
 }
 
-/// Whether `entry` is still the open entry the outbox holds at its nonce: sent, and the same
+/// Whether `entry` is still the open entry the outbox holds at its nonce: sent, not closed
+/// (an attempt closed short of its crediting depth stays held for its bytes), and the same
 /// transaction.
 pub(super) fn still_open(entry: &OutboxEntry) -> bool {
     outbox::get(entry.key()).is_some_and(|current| {
-        current.status == OutboxStatus::Sent && current.tx_hash() == entry.tx_hash()
+        current.status == OutboxStatus::Sent
+            && current.closed_at.is_none()
+            && current.tx_hash() == entry.tx_hash()
     })
 }
 

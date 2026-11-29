@@ -1290,3 +1290,23 @@ fn a_halt_during_the_approvals_stops_the_withdrawal() {
         assert_eq!(super::super::item(id).unwrap().status, MoveStatus::Open);
     });
 }
+
+/// K12 of the final review (2026-11-29): the ICP pocket's own shortfall latch, which its hourly
+/// check records in a message of its own, stops a move's next call that moves money as a halt
+/// or a pause does. Before, only those two were read there.
+#[test]
+fn the_icp_pockets_latch_stops_a_moves_next_call() {
+    on_fresh_memory(|| {
+        let _ = pool_with_move(MoveDirection::IcpToBase, usdc(1_000), TokenAmount::ZERO);
+        assert_eq!(landed_stop(), None);
+        crate::pool::icp::note_icp_check(
+            Ok(types::pool::IcpCheck {
+                observed: usdc(900),
+                expected: usdc(1_000),
+                shortfall: true,
+            }),
+            at(9),
+        );
+        assert!(landed_stop().is_some_and(|why| why.contains("latched short")));
+    });
+}

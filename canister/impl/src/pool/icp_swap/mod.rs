@@ -1275,8 +1275,9 @@ async fn refund(
         .transfer(ledger, to, amount, refund_dedup(payout))
         .await
     {
+        // the pin dropped only once the undo is written: a write that failed leaves the
+        // payout undoing, and its next ask is the same transfer the ledger deduplicates
         Ok(block) => {
-            refund_answered(payout.id);
             record(
                 PoolStep::PayoutUndone {
                     id: payout.id,
@@ -1284,7 +1285,9 @@ async fn refund(
                     block: Some(block),
                 },
                 clock(),
-            )
+            )?;
+            refund_answered(payout.id);
+            Ok(())
         }
         // asked again as the same refund; one never sent moved nothing
         Err(error @ (CallError::Unknown(_) | CallError::NotSent(_))) => {

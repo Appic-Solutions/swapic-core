@@ -664,6 +664,10 @@ fn landed_stop() -> Option<String> {
     if meta.pool_paused_at.is_some() || meta.pool_paused_by.is_some() {
         return Some("the pool is paused".to_string());
     }
+    // the ICP pocket's own latch, which its hourly check records in a message of its own
+    if pool_store::ledger().icp_shortfall_at.is_some() {
+        return Some("the ICP pocket is latched short".to_string());
+    }
     None
 }
 

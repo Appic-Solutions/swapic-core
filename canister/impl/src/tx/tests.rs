@@ -1665,6 +1665,12 @@ fn only_an_entry_still_open_is_pushed_again() {
             ..entry.clone()
         });
         assert!(!still_open(&entry), "not out any more");
+        // closed short of its crediting depth, held for its bytes (K13 of the final review)
+        outbox::put(OutboxEntry {
+            closed_at: Some(BlockNumber::new(5)),
+            ..entry.clone()
+        });
+        assert!(!still_open(&entry), "closed, its bytes kept");
         outbox::remove(entry.key());
         assert!(!still_open(&entry), "closed meanwhile");
         outbox::put(OutboxEntry {
