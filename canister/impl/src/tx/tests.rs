@@ -1639,14 +1639,16 @@ fn least_gas_is_the_intrinsic_floor_of_the_data() {
 /// A cancel is signed at the chain's own estimate of its self-transfer with headroom, never
 /// under 21,000: Arbitrum's gas carries its L1 data, and it refused the 21,000 of a plain
 /// transfer as too low (it estimated 21,314 on 2026-11-29), which kept the nonce, and every
-/// later one of the chain, from ever mining. Where no estimate is read, 21,000.
+/// later one of the chain, from ever mining. Where no estimate is read, nothing is signed.
 #[test]
 fn a_cancel_is_signed_at_its_chains_own_estimate() {
-    assert_eq!(cancel_gas_of(21_314), 31_971);
-    assert_eq!(cancel_gas_of(21_000), 31_500);
-    assert_eq!(cancel_gas_of(5_000), CANCEL_GAS_LIMIT);
-    // one node's answer gone wrong is held to a self-transfer's sane most
-    assert_eq!(cancel_gas_of(u64::MAX), CANCEL_GAS_MAX);
+    assert_eq!(cancel_gas_of(21_314), Some(31_971));
+    assert_eq!(cancel_gas_of(21_000), Some(31_500));
+    assert_eq!(cancel_gas_of(5_000), Some(CANCEL_GAS_LIMIT));
+    // above a self-transfer's sane most it is not signed (under what the chain asks, it would
+    // never mine): the next pass reads it again (Y6 of the xhigh review)
+    assert_eq!(cancel_gas_of(400_000), None);
+    assert_eq!(cancel_gas_of(u64::MAX), None);
 }
 
 /// C24 of the review (2026-11-29): an entry is pushed again (rebroadcast or replaced) only
