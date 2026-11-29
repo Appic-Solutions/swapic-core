@@ -235,6 +235,19 @@ pub async fn resolve_deposit(
     let r#ref = <[u8; 32]>::try_from(r#ref.as_slice())
         .map(types::hash::PoolRef::new)
         .map_err(|_| PoolError::NotAllowed("a deposit's ref is its 32 bytes".to_string()))?;
+    // a refund is a transaction no call brings a reading for: the gas is read first, before
+    // anything is checked or recorded, as `resolve_orphan` reads it, so the screen and the
+    // pool's guard below see the world after the read (before, the read came after the
+    // resolution was recorded, and a payer sanctioned or a pool paused meanwhile was still
+    // refunded). Only a controller's call reads it
+    if resolution == DepositResolution::Refund {
+        pool::controller_only(is_halted(), ic_cdk::api::is_controller(&caller), "resolves a deposit")?;
+        if let Some(chain) = crate::storage::config::get().pool_chain {
+            crate::gas::ensure_fresh(chain).await.map_err(|failure| {
+                PoolError::Unavailable(format!("the gas price: {failure:?}"))
+            })?;
+        }
+    }
     let refund = pool::resolve::deposit::resolve(
         is_halted,
         ic_cdk::api::is_controller(&caller),
@@ -250,15 +263,6 @@ pub async fn resolve_deposit(
     let Some(refund) = refund else {
         return Ok(());
     };
-    // a refund is a transaction no call brings a reading for: the gas is read first, as
-    // `resolve_orphan` reads it (before, the signature failed on an aged reading almost
-    // every time); one not read leaves the orphan for `resolve_orphan`
-    if let Err(failure) = crate::gas::ensure_fresh(refund.key.chain).await {
-        return Err(PoolError::Unavailable(format!(
-            "its refund waits for the gas price ({failure:?}), its USDC held as an orphan for \
-             resolve_orphan"
-        )));
-    }
     pool::orphans::send(refund).await.map_err(|error| {
         PoolError::Unavailable(format!(
             "its refund was not signed, its USDC held as an orphan for resolve_orphan: {error:?}"
