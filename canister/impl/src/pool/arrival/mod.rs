@@ -444,18 +444,19 @@ impl NoArrival {
     }
 }
 
-/// Whether the receipt holds a transfer only an Eco proof can explain, which needs the
-/// source transaction read.
+/// Whether the receipt holds a transfer only a proof on its source chain can explain (an Across
+/// fill, an Eco fill), which needs the source transaction read.
 pub fn needs_source(base: &Receipt, chain: &PoolChain) -> bool {
-    // an Across fill to the canister is proven on its deposit's own chain
+    // an Across fill to the canister is proven on its deposit's own chain: only a transfer
+    // a fill pays, never one beside a stranger's fill in the same multicall (a refund leaf the
+    // SpokePool executes after another's slow fill is proven here, and was skipped for good)
     let across_fill = chain.across.as_ref().is_some_and(|across| {
-        base.logs
-            .iter()
-            .any(|log| log.is(across.spoke_pool, types::swapic::across::topics::filled_relay()))
-            && base
-                .transfers_to(chain)
-                .iter()
-                .any(|(_, from, _)| *from != chain.runner && *from != EvmAddress::ZERO)
+        base.transfers_to(chain).iter().any(|(log, from, value)| {
+            matches!(
+                crate::pool::across::explain(&base.logs, log.index, *from, *value, across, &mut Vec::new()),
+                crate::pool::across::Explained::Fill(_)
+            )
+        })
     });
     if across_fill {
         return true;

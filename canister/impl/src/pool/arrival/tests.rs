@@ -1825,6 +1825,70 @@ fn an_across_fill_needs_its_source_and_a_refund_leaf_is_an_across_refund() {
     );
 }
 
+/// An Across refund in the same multicall as a stranger's fill (the SpokePool executes fills
+/// and refund leaves together) needs no source and is credited: only a transfer a fill pays
+/// needs one. Before, any fill in the receipt made the refund need a source, the backup
+/// skipped it for good and the watcher's report was refused, so the payout it undoes was never
+/// refunded.
+#[test]
+fn a_refund_beside_a_strangers_fill_needs_no_source() {
+    let leaves: Value =
+        serde_json::from_str(include_str!("../across/samples/bsc_refund_leaves.json")).unwrap();
+    let refunds = Receipt::parse(&leaves["receipt"]).unwrap();
+    let depositor = address("0x144c5fb302dbaa789fc59bbec301169eaa56c5fc");
+    let eth = address("0x2170ed0880ac9a755fd29b2688956bd959f933f8");
+    let spoke_pool = address("0x4e8e101924ede233c13e2d8622dc8aed2872d505");
+    let bsc = PoolChain {
+        chain: ChainId::BSC,
+        usdc: eth,
+        canister: depositor,
+        eco_portal: None,
+        across: Some(crate::pool::across::AcrossPool {
+            chain: ChainId::BSC,
+            spoke_pool,
+            usdc: eth,
+            canister: depositor,
+            origins: vec![],
+        }),
+        ..base()
+    };
+    // ADAPTED: T0's real fill on Arbitrum (to its own recipient), moved to this SpokePool and
+    // put just before the canister's transfer
+    let t0: Value = serde_json::from_str(include_str!(
+        "../../../../types/src/swapic/across/samples/t0_receipts.json"
+    ))
+    .unwrap();
+    let fill_topic = types::swapic::across::topics::filled_relay();
+    let mut fill = Receipt::parse(&t0["fill"])
+        .unwrap()
+        .logs
+        .into_iter()
+        .find(|log| log.topics.first() == Some(&fill_topic))
+        .expect("T0's fill");
+    fill.address = spoke_pool;
+    let canisters = refunds.transfers_of(eth, depositor);
+    let [(transfer, _, _)] = canisters.as_slice() else {
+        panic!("one transfer to the canister");
+    };
+    let index = transfer.index;
+    let mut multicall = refunds.clone();
+    let at = multicall
+        .logs
+        .iter()
+        .position(|log| log.index == index)
+        .unwrap();
+    multicall.logs.insert(at, fill);
+    for (n, log) in multicall.logs.iter_mut().enumerate() {
+        log.index = u64::try_from(n).unwrap();
+    }
+    assert!(!needs_source(&multicall, &bsc));
+    let found = find(&multicall, None, &bsc).unwrap();
+    let [one] = found.as_slice() else {
+        panic!("one transfer to the canister");
+    };
+    assert_eq!(one.proof, Proof::AcrossRefund);
+}
+
 /// D9 in the fold: an Across refund credits the payout Across owes back, its whole deposit,
 /// and the rest is the canister's own surplus on the books; credited once.
 #[test]
