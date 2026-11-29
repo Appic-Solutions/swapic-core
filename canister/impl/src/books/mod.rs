@@ -48,6 +48,37 @@ pub fn network_fee_in(receipt: &Value, path: FeePath) -> TokenAmount {
     fee_steps(&logs, path.usdc, path.runner, path.canister)
 }
 
+/// What the canister books as the fee of its own transaction `signed` (its calldata), off
+/// `receipt`: the receipt's fee steps, never more than the fee steps the canister signed in it.
+/// The receipt is one node's answer, and a log added to it would book a fee the canister never
+/// got, which every hourly check then finds short and no line takes back; a fee step is
+/// always a fixed `usdc.transfer(canister, fee)` (abi.md 6.1), carried verbatim in what the
+/// canister signs.
+pub fn booked_network_fee(receipt: &Value, path: FeePath, signed: &[u8]) -> TokenAmount {
+    network_fee_in(receipt, path).min(signed_fee_steps(signed, path.canister))
+}
+
+/// The sum of every `transfer(canister, amount)` call in `calldata`, wherever its bytes sit
+/// (an order's step, inside a message): the most the fee steps it carries pay the canister.
+pub fn signed_fee_steps(calldata: &[u8], canister: EvmAddress) -> TokenAmount {
+    let mut call = types::swapic::selectors::TRANSFER.to_vec();
+    call.extend_from_slice(&canister.to_word());
+    let mut sum = TokenAmount::ZERO;
+    let mut at = 0;
+    while let Some(found) = calldata
+        .get(at..)
+        .and_then(|rest| rest.windows(call.len()).position(|window| window == call))
+    {
+        let start = at + found + call.len();
+        if let Some(amount) = calldata.get(start..start + 32) {
+            let amount = TokenAmount::from_u256(alloy_primitives::U256::from_be_slice(amount));
+            sum = sum.checked_add(amount).unwrap_or(TokenAmount::MAX);
+        }
+        at += found + 1;
+    }
+    sum
+}
+
 /// The fee steps in `logs`: every Runner transfer of `usdc` to `canister` no `PaidOut`
 /// explains, by the one classifier the pool's arrivals read too.
 fn fee_steps(

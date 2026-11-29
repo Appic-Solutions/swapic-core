@@ -1302,7 +1302,7 @@ fn landed(
                     let receipt = parse_receipt(value, &entry.hashes).ok()?;
                     Some(Receipt {
                         network_fee: fee_path.map_or(types::TokenAmount::ZERO, |path| {
-                            crate::books::network_fee_in(value, path)
+                            crate::books::booked_network_fee(value, path, &entry.data)
                         }),
                         eco_intent: fee_path.and_then(|path| eco_intent_in(value, &path)),
                         across: across_pin.map(|pin| {

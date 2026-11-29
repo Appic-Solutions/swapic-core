@@ -79,6 +79,57 @@ fn the_network_fee_is_the_fee_steps_transfer() {
     );
 }
 
+/// A relay's fee is booked at most at the fee steps the canister signed: its receipt is one
+/// node's answer, and a transfer log added to it (a faulty node or provider) booked a fee the
+/// canister never got, which paused the pool at every hourly check for good. Before, the
+/// receipt alone decided. Measured on prod's Base relays (2026-11-29): each fee received was
+/// exactly its signed step, and a finish signs none.
+#[test]
+fn a_relays_fee_is_booked_at_most_at_its_signed_fee_steps() {
+    let path = FeePath {
+        usdc: EvmAddress::new([0x83; 20]),
+        runner: EvmAddress::new([0xd9; 20]),
+        canister: EvmAddress::new([0xca; 20]),
+        eco_portal: None,
+    };
+    let topic = format!("0x{}", hex::encode(types::swapic::topics::transfer()));
+    let word = |address: EvmAddress| format!("0x{}", hex::encode(address.to_word()));
+    let receipt = |amount: u64| {
+        json!({ "logs": [{
+            "address": format!("0x{}", hex::encode([0x83; 20])),
+            "topics": [topic, word(path.runner), word(path.canister)],
+            "data": format!("0x{amount:064x}"),
+        }] })
+    };
+    // a signed relay: some calldata, its fee step's call, more calldata
+    let mut signed = vec![0x11; 68];
+    signed.extend(types::swapic::transfer_calldata(
+        path.canister,
+        alloy_primitives::U256::from(160_365_u64),
+    ));
+    signed.extend([0x22; 40]);
+    assert_eq!(
+        booked_network_fee(&receipt(160_365), path, &signed),
+        TokenAmount::from(160_365_u64)
+    );
+    // a forged log of a trillion books no more than the signed step
+    assert_eq!(
+        booked_network_fee(&receipt(1_000_000_000_000), path, &signed),
+        TokenAmount::from(160_365_u64)
+    );
+    // a transaction that signed no fee step books none
+    assert_eq!(
+        booked_network_fee(&receipt(160_365), path, &[0x11; 200]),
+        TokenAmount::ZERO
+    );
+    // another recipient's transfer in the calldata is no fee step of the canister's
+    let to_another = types::swapic::transfer_calldata(
+        EvmAddress::new([0x77; 20]),
+        alloy_primitives::U256::from(5_u64),
+    );
+    assert_eq!(signed_fee_steps(&to_another, path.canister), TokenAmount::ZERO);
+}
+
 const MINUTE: u64 = 60_000_000_000;
 
 fn at_minute(minute: u64) -> Timestamp {
