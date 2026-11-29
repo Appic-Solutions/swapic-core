@@ -314,3 +314,19 @@ fn a_large_source_receipt_is_read_again_at_the_larger_cap() {
     assert_eq!(read, Ok(crate::tx::MAX_RECEIPT_BYTES_PER_ITEM));
     assert_eq!(asked.borrow().len(), 1);
 }
+
+/// A zero least network fee in the config still wants a fee step: a burn whose order paid the
+/// canister nothing never proves its fee. Before, a zero row finished it.
+#[test]
+fn a_zero_fee_row_still_wants_a_fee_step() {
+    let message = attested();
+    let chain = base();
+    assert_eq!(
+        proves(&real(), &message, &chain, CANISTER, TokenAmount::ZERO).map(drop),
+        Err(FinishError::Source("paid the canister no fee step"))
+    );
+    assert_eq!(
+        proves(&with_fee(real(), 1), &message, &chain, CANISTER, TokenAmount::ZERO).map(drop),
+        Ok(())
+    );
+}

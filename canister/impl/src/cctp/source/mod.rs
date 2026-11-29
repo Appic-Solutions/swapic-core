@@ -37,6 +37,9 @@ pub fn proves(
     if !receipt.success {
         return Err(FinishError::Source("reverted"));
     }
+    // a fee step of at least one unit always: a zero row in the config would otherwise
+    // finish a burn whose order paid the canister nothing
+    let needed = needed.max(TokenAmount::from(1_u8));
     let starts: Vec<u64> = receipt
         .logs
         .iter()
