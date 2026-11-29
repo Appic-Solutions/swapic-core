@@ -2237,3 +2237,25 @@ fn a_plan_is_decoded_and_its_delivery_read_as_check_reads_them() {
         ))
     );
 }
+
+/// C19 of the review (2026-11-29): an undo refund whose answer was lost is asked again at the
+/// amount it was first asked at, even after the ledger's fee changed, so the ledger sees the
+/// same transfer and pays it once; the amount is dropped once answered. Before, a retry
+/// recomputed it from the live fee: another transfer, a second refund.
+#[test]
+fn a_refund_asked_again_keeps_its_first_amount() {
+    crate::storage::on_fresh_memory(|| {
+        crate::storage::init();
+        let first = TokenAmount::from(99_990_u32);
+        assert_eq!(refund_pinned(7, first), first);
+        // the ledger's fee rose before the retry
+        assert_eq!(refund_pinned(7, TokenAmount::from(99_980_u32)), first);
+        // another payout's refund is its own
+        assert_eq!(refund_pinned(8, TokenAmount::from(5_u32)), TokenAmount::from(5_u32));
+        refund_answered(7);
+        assert_eq!(
+            refund_pinned(7, TokenAmount::from(99_980_u32)),
+            TokenAmount::from(99_980_u32)
+        );
+    });
+}

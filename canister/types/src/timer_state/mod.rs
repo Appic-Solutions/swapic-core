@@ -185,6 +185,11 @@ pub struct TimerState {
     /// payout does. Dropped once a drive goes through, or it stops.
     #[n(14)]
     pub payout_failures: Option<BTreeMap<u64, u32>>,
+    /// The amount each ICP swap's undo refund was first asked at, by payout: every retry asks
+    /// that same transfer, which the ledger deduplicates. One recomputed after a ledger's fee
+    /// changed would be another transfer, a second refund. Dropped once answered.
+    #[n(15)]
+    pub refunds_asked: Option<BTreeMap<u64, crate::TokenAmount>>,
 }
 
 /// The most Across refunds the read of Base keeps aside: past it, the read stops before the
