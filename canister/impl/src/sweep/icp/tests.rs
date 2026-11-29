@@ -35,3 +35,18 @@ fn a_lost_sweep_is_not_asked_again_while_halted_or_busy() {
         Some("users' ICP is held".to_string())
     );
 }
+
+/// K2 of the final review (2026-11-29): a sweep's re-ask that never left the canister says
+/// nothing of its first ask, whose answer was lost and which may have landed: it is kept and
+/// asked again, never taken back (which booked the swept amount back for a second sweep). A
+/// first ask never sent, and a refusal of either, take it back.
+#[test]
+fn a_re_ask_never_sent_keeps_the_sweep() {
+    let not_sent = CallError::NotSent("SysTransient".to_string());
+    let refused = CallError::Refused("InsufficientFunds".to_string());
+    assert!(taken_back_on(&not_sent, Ask::First));
+    assert!(!taken_back_on(&not_sent, Ask::Again));
+    assert!(taken_back_on(&refused, Ask::First));
+    assert!(taken_back_on(&refused, Ask::Again));
+    assert!(!taken_back_on(&CallError::Unknown("lost".to_string()), Ask::First));
+}
