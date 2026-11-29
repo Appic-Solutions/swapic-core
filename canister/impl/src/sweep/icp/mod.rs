@@ -227,12 +227,23 @@ pub(crate) fn pending(
         .map(|(id, _)| *id)
 }
 
+/// How long after its first ask a sweep's transfer is left to that ask: the hourly retry never
+/// races a first ask still in flight (whose never-sent answer takes the sweep back).
+pub(crate) const FIRST_ASK_WINDOW_NS: u64 = 10 * 60 * 1_000_000_000;
+
 /// Why a lost sweep's transfer is not asked again now, if it is not: the canister is halted,
-/// or its asset holds users' money (the door's own `busy` rule). Before, the hourly retry
-/// asked whatever held.
-pub(crate) fn retry_held(halted: bool, busy: Option<String>) -> Option<String> {
+/// its asset holds users' money (the door's own `busy` rule), or its first ask may still be
+/// out (asked under [`FIRST_ASK_WINDOW_NS`] ago). Before, the hourly retry asked whatever held.
+pub(crate) fn retry_held(
+    halted: bool,
+    busy: Option<String>,
+    asked_ns_ago: u64,
+) -> Option<String> {
     if halted {
         return Some("the canister is halted".to_string());
+    }
+    if asked_ns_ago < FIRST_ASK_WINDOW_NS {
+        return Some("its first ask may still be out".to_string());
     }
     busy
 }
@@ -241,7 +252,8 @@ pub(crate) fn retry_held(halted: bool, busy: Option<String>) -> Option<String> {
 pub async fn retry_lost() {
     for (id, ask) in timer_state::get().icp_sweeps {
         let busy = read_state(|state| super::busy(state, ask.asset));
-        if let Some(why) = retry_held(require_not_halted().is_err(), busy) {
+        let asked_ns_ago = ic_cdk::api::time().saturating_sub(ask.created_at.as_nanos());
+        if let Some(why) = retry_held(require_not_halted().is_err(), busy, asked_ns_ago) {
             crate::pool::log(&format!("the sweep {id}'s transfer waits: {why}"));
             continue;
         }

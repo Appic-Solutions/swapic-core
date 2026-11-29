@@ -28,12 +28,15 @@ fn a_sweep_waits_for_an_unanswered_one_of_its_asset() {
 /// holds users' money, as the door asks nothing then.
 #[test]
 fn a_lost_sweep_is_not_asked_again_while_halted_or_busy() {
-    assert_eq!(retry_held(false, None), None);
-    assert!(retry_held(true, None).is_some());
+    let old = FIRST_ASK_WINDOW_NS;
+    assert_eq!(retry_held(false, None, old), None);
+    assert!(retry_held(true, None, old).is_some());
     assert_eq!(
-        retry_held(false, Some("users' ICP is held".to_string())),
+        retry_held(false, Some("users' ICP is held".to_string()), old),
         Some("users' ICP is held".to_string())
     );
+    // its first ask may still be out (Y7 of the xhigh review): left to it
+    assert!(retry_held(false, None, old - 1).is_some());
 }
 
 /// K2 of the final review (2026-11-29): a sweep's re-ask that never left the canister says
