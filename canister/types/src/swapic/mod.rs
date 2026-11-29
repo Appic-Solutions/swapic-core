@@ -729,6 +729,17 @@ pub fn allowance_calldata(owner: EvmAddress, spender: EvmAddress) -> Vec<u8> {
 }
 
 /// `Swapic.runFor(order, auth)`: the canister's relay of a gasless order.
+/// The order a `runFor(order, auth)` call carries, decoded canonically: none for calldata of
+/// any other call.
+pub fn order_of_run_for(calldata: &[u8]) -> Option<Order> {
+    if calldata.get(..4) != Some(selectors::RUN_FOR.as_slice()) {
+        return None;
+    }
+    runForCall::abi_decode_with_config(calldata, strict())
+        .ok()
+        .map(|call| call.order)
+}
+
 pub fn run_for_calldata(order: &Order, auth: &GaslessAuth) -> Vec<u8> {
     runForCall {
         order: order.clone(),

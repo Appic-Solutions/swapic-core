@@ -55,28 +55,27 @@ pub fn network_fee_in(receipt: &Value, path: FeePath) -> TokenAmount {
 /// always a fixed `usdc.transfer(canister, fee)` (abi.md 6.1), carried verbatim in what the
 /// canister signs.
 pub fn booked_network_fee(receipt: &Value, path: FeePath, signed: &[u8]) -> TokenAmount {
-    network_fee_in(receipt, path).min(signed_fee_steps(signed, path.canister))
+    network_fee_in(receipt, path).min(signed_fee_steps(signed, path.usdc, path.canister))
 }
 
-/// The sum of every `transfer(canister, amount)` call in `calldata`, wherever its bytes sit
-/// (an order's step, inside a message): the most the fee steps it carries pay the canister.
-pub fn signed_fee_steps(calldata: &[u8], canister: EvmAddress) -> TokenAmount {
-    let mut call = types::swapic::selectors::TRANSFER.to_vec();
-    call.extend_from_slice(&canister.to_word());
-    let mut sum = TokenAmount::ZERO;
-    let mut at = 0;
-    while let Some(found) = calldata
-        .get(at..)
-        .and_then(|rest| rest.windows(call.len()).position(|window| window == call))
-    {
-        let start = at + found + call.len();
-        if let Some(amount) = calldata.get(start..start + 32) {
-            let amount = TokenAmount::from_u256(alloy_primitives::U256::from_be_slice(amount));
-            sum = sum.checked_add(amount).unwrap_or(TokenAmount::MAX);
-        }
-        at += found + 1;
-    }
-    sum
+/// What the fee steps of the order a signed `runFor` carries pay the canister: each step that
+/// is exactly `usdc.transfer(canister, amount)` (abi.md 6.1). Any other transaction the
+/// canister signs (a finish, a payout's `run`) carries no fee step: nothing. Read from the
+/// order's own steps, so a user's memo or recipe whose bytes spell such a call adds nothing
+/// (before, any matching bytes in the calldata counted).
+pub fn signed_fee_steps(calldata: &[u8], usdc: EvmAddress, canister: EvmAddress) -> TokenAmount {
+    let Some(order) = types::swapic::order_of_run_for(calldata) else {
+        return TokenAmount::ZERO;
+    };
+    order
+        .steps
+        .iter()
+        .filter_map(|step| types::swapic::fee_transfer_of(step, usdc))
+        .filter(|(to, _)| *to == canister)
+        .try_fold(TokenAmount::ZERO, |sum, (_, amount)| {
+            sum.checked_add(TokenAmount::from_u256(amount))
+        })
+        .unwrap_or(TokenAmount::MAX)
 }
 
 /// The fee steps in `logs`: every Runner transfer of `usdc` to `canister` no `PaidOut`

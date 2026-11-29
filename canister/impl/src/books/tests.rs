@@ -101,13 +101,37 @@ fn a_relays_fee_is_booked_at_most_at_its_signed_fee_steps() {
             "data": format!("0x{amount:064x}"),
         }] })
     };
-    // a signed relay: some calldata, its fee step's call, more calldata
-    let mut signed = vec![0x11; 68];
-    signed.extend(types::swapic::transfer_calldata(
-        path.canister,
-        alloy_primitives::U256::from(160_365_u64),
-    ));
-    signed.extend([0x22; 40]);
+    // a signed relay: runFor of an order whose fee step pays the canister, its memo spelling
+    // another such call (N5 of the final review: a memo's bytes count nothing)
+    use alloy_primitives::{Address, U256};
+    let addr = |a: EvmAddress| Address::from(*a.as_bytes());
+    let fee_step = |to: EvmAddress, amount: u64| types::swapic::Step {
+        target: addr(path.usdc),
+        data: types::swapic::transfer_calldata(to, U256::from(amount)).into(),
+        token: Address::ZERO,
+        min: U256::ZERO,
+        writes: vec![],
+    };
+    let order = types::swapic::Order {
+        r#ref: [1; 32].into(),
+        payer: Address::repeat_byte(0x8f),
+        tokenIn: addr(path.usdc),
+        amountIn: U256::from(10_000_000u64),
+        deadline: U256::from(1_800_000_000u64),
+        steps: vec![
+            fee_step(path.canister, 160_365),
+            fee_step(EvmAddress::new([0x77; 20]), 5),
+        ],
+        payout: types::swapic::Payout {
+            token: Address::ZERO,
+            recipient: Address::ZERO,
+            minOut: U256::ZERO,
+        },
+        memo: types::swapic::transfer_calldata(path.canister, U256::from(1_000_000_000_000u64))
+            .into(),
+    };
+    let signed =
+        types::swapic::run_for_calldata(&order, &types::swapic::GaslessAuth::default());
     assert_eq!(
         booked_network_fee(&receipt(160_365), path, &signed),
         TokenAmount::from(160_365_u64)
@@ -117,17 +141,17 @@ fn a_relays_fee_is_booked_at_most_at_its_signed_fee_steps() {
         booked_network_fee(&receipt(1_000_000_000_000), path, &signed),
         TokenAmount::from(160_365_u64)
     );
-    // a transaction that signed no fee step books none
+    // a transaction that signed no fee step (a finish, a payout's run) books none, whatever
+    // bytes it carries
     assert_eq!(
         booked_network_fee(&receipt(160_365), path, &[0x11; 200]),
         TokenAmount::ZERO
     );
-    // another recipient's transfer in the calldata is no fee step of the canister's
-    let to_another = types::swapic::transfer_calldata(
-        EvmAddress::new([0x77; 20]),
-        alloy_primitives::U256::from(5_u64),
+    let bare = types::swapic::transfer_calldata(path.canister, U256::from(160_365u64));
+    assert_eq!(
+        signed_fee_steps(&bare, path.usdc, path.canister),
+        TokenAmount::ZERO
     );
-    assert_eq!(signed_fee_steps(&to_another, path.canister), TokenAmount::ZERO);
 }
 
 const MINUTE: u64 = 60_000_000_000;
