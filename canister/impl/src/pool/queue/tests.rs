@@ -1806,12 +1806,12 @@ fn a_drive_failing_every_pass_stops_for_a_human_at_the_attempts() {
     });
 }
 
-/// K4 of the final review (2026-11-29): only a sale that began and whose outcome is not known
-/// counts toward a human's stop; an unbegun sale (a pool refusing its quote), a settled one, or
-/// a payout no longer swapping counts nothing. Before, every failed drive counted, and an
-/// unbegun sale a pool kept refusing stopped for a human where it would have been undone.
+/// K4 of the final review and Y3 of the xhigh one (2026-11-29): once a payout's first sale
+/// began, every failed drive counts toward a human's stop (a sale of unknown outcome, a second
+/// leg or a way back a pool keeps refusing); before it (a pool refusing its quote, undone when
+/// too late to sell) or once the payout left Swapping, nothing counts.
 #[test]
-fn only_a_begun_sale_of_unknown_outcome_counts_toward_a_stop() {
+fn only_a_payout_past_its_first_sales_start_counts_toward_a_stop() {
     use types::pool::{PayoutProgress, PayoutStatus, SwapLeg};
     let begun = SwapLeg {
         begun: true,
@@ -1822,26 +1822,16 @@ fn only_a_begun_sale_of_unknown_outcome_counts_toward_a_stop() {
         ..PayoutProgress::default()
     };
     assert!(sale_unknown(&PayoutStatus::Swapping, Some(&legs(begun))));
-    assert!(!sale_unknown(&PayoutStatus::Swapping, Some(&legs(SwapLeg::default()))));
-    assert!(!sale_unknown(&PayoutStatus::Swapping, None));
-    let settled = SwapLeg {
+    // the first sale done, its second leg refused every pass: counted
+    let sold = SwapLeg {
         out: Some(usdc(1)),
         ..begun
     };
-    assert!(!sale_unknown(&PayoutStatus::Swapping, Some(&legs(settled))));
-    let undone = SwapLeg {
-        undone: Some(TokenAmount::ZERO),
-        ..begun
-    };
-    assert!(!sale_unknown(&PayoutStatus::Swapping, Some(&legs(undone))));
+    assert!(sale_unknown(&PayoutStatus::Swapping, Some(&legs(sold))));
+    assert!(!sale_unknown(&PayoutStatus::Swapping, Some(&legs(SwapLeg::default()))));
+    assert!(!sale_unknown(&PayoutStatus::Swapping, None));
     assert!(!sale_unknown(
         &PayoutStatus::Undoing("refunded".to_string()),
         Some(&legs(begun))
     ));
-    // the way back's own sale counts as the first's does
-    let back = PayoutProgress {
-        back: Some(begun),
-        ..PayoutProgress::default()
-    };
-    assert!(sale_unknown(&PayoutStatus::Swapping, Some(&back)));
 }

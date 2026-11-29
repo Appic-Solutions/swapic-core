@@ -551,19 +551,13 @@ pub fn pick(clock: impl Fn() -> Timestamp + Copy, start: &mut impl FnMut(Job) ->
     acted
 }
 
-/// Whether a payout at `status` with `legs` holds a sale that began and whose outcome is not
-/// known (no output, not undone): what a failed drive of it counts toward a human's stop.
+/// Whether a payout at `status` with `legs` is swapping past its first sale's start: what a
+/// failed drive of it counts toward a human's stop.
 pub(crate) fn sale_unknown(
     status: &types::pool::PayoutStatus,
     legs: Option<&types::pool::PayoutProgress>,
 ) -> bool {
-    *status == types::pool::PayoutStatus::Swapping
-        && legs.is_some_and(|legs| {
-            [Some(&legs.swap), legs.second.as_ref(), legs.back.as_ref()]
-                .into_iter()
-                .flatten()
-                .any(|leg| leg.begun && leg.out.is_none() && leg.undone.is_none())
-        })
+    *status == types::pool::PayoutStatus::Swapping && legs.is_some_and(|legs| legs.swap.begun)
 }
 
 /// One more failed drive of payout `id`: at [`types::pool::MAX_PAYOUT_ATTEMPTS`] in a row, its
@@ -624,12 +618,12 @@ pub async fn run(
             Err(Stop::Retry(why)) | Err(Stop::Append(why)) => {
                 log(&format!("the pool payout {id} waits: {why}"))
             }
-            // a sale that began and whose outcome is not known is counted: at the attempts a
-            // deposit's payout has, it stops for a human, never failing every pass for good
-            // (the pool it holds stays held: nothing is guessed). Any other failure (a pool's
-            // own refusal before a sale, one after the payout already ended) counts nothing
-            // and drops the count (before, every failure counted, and an unbegun sale a pool
-            // kept refusing stopped for a human where it would have been undone)
+            // once its first sale began, every failure is counted: at the attempts a deposit's
+            // payout has, it stops for a human, never failing every pass for good (the pool it
+            // holds stays held: nothing is guessed): a sale of unknown outcome, a second leg or
+            // a way back a pool keeps refusing, a fee not read. Before its first sale (a pool
+            // refusing its quote, undone when too late to sell) or once it left Swapping,
+            // nothing is counted and the count is dropped
             Err(Stop::Failed(why)) => {
                 log(&format!("the pool payout {id} failed: {why}"));
                 let unknown = pool_store::payout(id)
