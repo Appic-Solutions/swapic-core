@@ -325,7 +325,10 @@ async fn run_beside_with(
             )?;
             Ok(LegEnd::Out(out))
         }
-        Err(CallError::Refused(why)) => settle(ledgers, spec, Some(before), Some(why), clock).await,
+        // refused, or never sent: the deposit never reached the pool
+        Err(CallError::Refused(why) | CallError::NotSent(why)) => {
+            settle(ledgers, spec, Some(before), Some(why), clock).await
+        }
         Err(_) => settle(ledgers, spec, Some(before), None, clock).await,
     }
 }

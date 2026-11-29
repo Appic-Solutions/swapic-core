@@ -713,7 +713,9 @@ async fn withdraw(
         .await
     {
         Ok(_) => {}
-        Err(CallError::Unknown(why)) => return Err(Stop::Retry(format!("the funding: {why}"))),
+        Err(CallError::Unknown(why) | CallError::NotSent(why)) => {
+            return Err(Stop::Retry(format!("the funding: {why}")))
+        }
         // never landed, or it can no longer be asked: the way back decides on what it reads
         Err(error) => {
             log(&format!("ALERT: the ck payout {id}'s funding: {error}"));
@@ -735,7 +737,9 @@ async fn withdraw(
         .await
     {
         Ok(()) => {}
-        Err(CallError::Unknown(why)) => return Err(Stop::Retry(format!("the approval: {why}"))),
+        Err(CallError::Unknown(why) | CallError::NotSent(why)) => {
+            return Err(Stop::Retry(format!("the approval: {why}")))
+        }
         Err(error) => {
             log(&format!("ALERT: the ck payout {id}'s approval: {error}"));
             return way_back(calls, payout, &fixed, minter.minter, clock).await;
@@ -776,6 +780,11 @@ async fn withdraw(
         Err(WithdrawFailure::Refused(refusal)) => {
             log(&format!("the ck payout {id} goes back: {refusal}"));
             way_back(calls, payout, &fixed, minter.minter, clock).await
+        }
+        // never reached the minter: nothing burned, asked again
+        Err(WithdrawFailure::NotSent(why)) => {
+            log(&format!("the ck payout {id} waits: the minter's call was never sent: {why}"));
+            Ok(Flow::Wait)
         }
         // never read as nothing burned, nor asked again before the minter's list says
         Err(WithdrawFailure::Unknown(why)) => {
@@ -837,7 +846,8 @@ async fn way_back(
             }
             // nothing ever moved: nothing left the main account
             Err(CallError::Refused(_)) => left = TokenAmount::ZERO,
-            Err(error @ CallError::Unknown(_)) => {
+            // asked again as the same transfer: one never sent moved nothing either
+            Err(error @ (CallError::Unknown(_) | CallError::NotSent(_))) => {
                 return Err(Stop::Retry(format!("the funding: {error}")))
             }
             Err(error @ CallError::Expired(_)) => {
@@ -977,7 +987,7 @@ async fn bring_back(
     {
         Ok(_) => Ok(()),
         Err(error) => {
-            if !matches!(error, CallError::Unknown(_)) {
+            if !matches!(error, CallError::Unknown(_) | CallError::NotSent(_)) {
                 log(&format!("ALERT: the ck payout {id}'s way back: {error}"));
             }
             Err(Stop::Retry(format!("the way back: {error}")))

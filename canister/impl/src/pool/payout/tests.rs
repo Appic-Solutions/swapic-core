@@ -55,6 +55,10 @@ struct Fake {
     swap_out: Cell<Option<TokenAmount>>,
     /// The pool answers the swap with its own `err`.
     swap_refused: Cell<bool>,
+    /// The next transfer never reaches its ledger (stopped for an upgrade, say).
+    transfer_not_sent: Cell<bool>,
+    /// The swap's call never leaves the canister (ic-cdk's failed send).
+    swap_not_sent: Cell<bool>,
     /// The canister's unused balances at the pool, token0 (ckUSDC) and token1; None: none.
     unused: Cell<Option<(TokenAmount, TokenAmount)>>,
     /// What the next swap leaves of the canister's at the pool, ckUSDC and token, added to
@@ -101,6 +105,9 @@ impl Ledgers for Fake {
         }
         if self.refuse.replace(false) {
             return Err(CallError::Refused("InsufficientFunds".into()));
+        }
+        if self.transfer_not_sent.replace(false) {
+            return Err(CallError::NotSent("icrc1_transfer: CanisterError: stopped".into()));
         }
         let key = (ledger, dedup.memo, dedup.created_at_nanos);
         let mut executed = self.executed.borrow_mut();
@@ -186,6 +193,9 @@ impl Ledgers for Fake {
         }
         if self.swap_refused.replace(false) {
             return Err(CallError::Refused("the pool answered Err(slippage)".into()));
+        }
+        if self.swap_not_sent.replace(false) {
+            return Err(CallError::NotSent("SysTransient: Couldn't send message".into()));
         }
         self.swap_out
             .get()
@@ -454,6 +464,29 @@ fn a_lost_answer_on_a_token_ledger_holds_the_payout_at_once() {
         let calls = fake.calls.borrow().len();
         assert!(block_on(drive_deposit(&fake, r#ref, clock, &open_pool)).is_ok());
         assert_eq!(fake.calls.borrow().len(), calls, "never asked again");
+    });
+}
+
+/// An output transfer on a token's ledger that never reached it (the ledger stopped for an
+/// upgrade, or the call never sent) moved nothing: it is never marked lost, and the next
+/// drive asks it again and pays, uncounted. Before, it was a lost answer on a ledger the
+/// canister does not trust to deduplicate, and the payout froze with no way out.
+#[test]
+fn a_transfer_never_sent_is_asked_again_and_paid() {
+    on_fresh_memory(|| {
+        crate::storage::init();
+        let r#ref = arrived_swap(token(), 5_000);
+        let fake = Fake::default();
+        fake.quote.set(Some(TokenAmount::from(8_000_u32)));
+        fake.swap_out.set(Some(TokenAmount::from(7_900_u32)));
+        fake.transfer_not_sent.set(true);
+        assert!(block_on(drive_deposit(&fake, r#ref, clock, &open_pool)).is_err());
+        let waiting = deposit(&r#ref).unwrap();
+        assert!(!waiting.payout.sent.unwrap().lost.0, "never lost");
+        assert!(waiting.payout.failed.is_none());
+        block_on(drive_deposit(&fake, r#ref, clock, &open_pool)).unwrap();
+        assert_eq!(deposit(&r#ref).unwrap().status, DepositStatus::Paid);
+        assert_eq!(fake.transfers().len(), 1);
     });
 }
 
@@ -1206,6 +1239,27 @@ fn a_refused_swap_is_undone_and_paid_all_as_ckusdc() {
         assert_eq!(paid.payout.swap.undone, Some(TokenAmount::ZERO));
         assert_eq!(paid.paid.unwrap().spent, usdc(99));
         assert_eq!(ledger().pockets.icp.reserved, TokenAmount::ZERO);
+    });
+}
+
+/// A begun swap whose call never left the canister (ic-cdk's failed send: no cycles room, no
+/// queue room) reached no pool: settled as a refusal before its deposit, undone at no cost and
+/// all of it paid as ckUSDC. Before, it read as an outcome unknown with nothing at the pool,
+/// and the payout failed on every pass, holding the pool for every other payout.
+#[test]
+fn a_swap_never_sent_is_undone_at_no_cost() {
+    on_fresh_memory(|| {
+        crate::storage::init();
+        let r#ref = arrived_swap(token(), 5_000);
+        let fake = Fake::default();
+        fake.quote.set(Some(TokenAmount::from(8_000_u32)));
+        fake.swap_not_sent.set(true);
+        block_on(drive_deposit(&fake, r#ref, clock, &open_pool)).unwrap();
+        assert_eq!(fake.transfers(), vec![(ckusdc(), account(1), less(99, 2))]);
+        let paid = deposit(&r#ref).unwrap();
+        assert_eq!(paid.status, DepositStatus::Paid);
+        assert_eq!(paid.payout.swap.undone, Some(TokenAmount::ZERO));
+        assert!(paid.payout.fell_back.is_some());
     });
 }
 

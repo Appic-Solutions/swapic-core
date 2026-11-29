@@ -196,6 +196,8 @@ struct Fake {
     pull_refused: Cell<bool>,
     quote: Cell<Option<TokenAmount>>,
     out: Cell<Option<TokenAmount>>,
+    /// The swap's call never leaves the canister (ic-cdk's failed send).
+    swap_not_sent: Cell<bool>,
     /// A pool's own quote and swap answer, over the ones above.
     quotes: RefCell<BTreeMap<Principal, TokenAmount>>,
     outs: RefCell<BTreeMap<Principal, TokenAmount>>,
@@ -384,6 +386,9 @@ impl Ledgers for Fake {
         self.calls
             .borrow_mut()
             .push(format!("swap {amount_in} at least {min_out}"));
+        if self.swap_not_sent.replace(false) {
+            return Err(CallError::NotSent("SysTransient: Couldn't send message".into()));
+        }
         if let Some(out) = self.outs.borrow().get(&pool) {
             return Ok(*out);
         }
@@ -563,6 +568,35 @@ fn a_refused_leg_refunds_the_token_less_what_it_spent() {
         let id = open(&request);
         let fake = Fake::default();
         fake.quote.set(Some(TokenAmount::from(2_100_000_u64)));
+        block_on(drive(&fake, id, clock, &open_pool)).unwrap();
+        let transfers: Vec<_> = fake.transfers.borrow().values().copied().collect();
+        assert_eq!(
+            transfers,
+            vec![(token(), account(6), TokenAmount::from(4_998_000_u64))]
+        );
+        assert!(matches!(
+            pool_store::payout(id).unwrap().status,
+            PayoutStatus::Undone(_)
+        ));
+    });
+}
+
+/// An ICP to EVM swap whose begun sale call never left the canister (ic-cdk's failed send)
+/// reached no pool: settled as a refusal before its deposit, the token goes back as a refused
+/// leg's does. Before, it read as an outcome unknown with nothing at the pool: the payout
+/// stayed Swapping for good and held every other sale at that pool.
+#[test]
+fn a_sale_never_sent_refunds_as_a_refused_one() {
+    on_fresh_memory(|| {
+        crate::storage::init();
+        pool_with(usdc(500));
+        let mut request = request(token(), TokenAmount::from(5_000_000_u64), usdc(2));
+        request.terms.premium = TokenAmount::from(4 * FEE);
+        let id = open(&request);
+        let fake = Fake::default();
+        fake.quote.set(Some(TokenAmount::from(2_100_000_u64)));
+        fake.out.set(Some(TokenAmount::from(2_050_000_u64)));
+        fake.swap_not_sent.set(true);
         block_on(drive(&fake, id, clock, &open_pool)).unwrap();
         let transfers: Vec<_> = fake.transfers.borrow().values().copied().collect();
         assert_eq!(

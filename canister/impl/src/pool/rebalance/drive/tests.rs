@@ -1144,6 +1144,33 @@ fn a_lost_answer_is_never_read_as_nothing_burned() {
     });
 }
 
+/// A minter's call that never left the canister (ic-cdk's failed send) burned nothing: the
+/// move is refused and asked again, its ckUSDC back in reserve, never stopped as a minter's
+/// answer lost. Before, it read as a lost answer and the move stopped for a controller.
+#[test]
+fn a_minter_call_never_sent_is_refused_and_asked_again() {
+    on_fresh_memory(|| {
+        let id = pool_with_move(MoveDirection::IcpToBase, usdc(1_000), TokenAmount::ZERO);
+        let item = super::super::item(id).unwrap();
+        let unsent = Fake {
+            balance: Nat::from(30_000_000_000_000_u64),
+            withdraw: Some(Err(ic::WithdrawFailure::NotSent(
+                "SysTransient: Couldn't send message".to_string(),
+            ))),
+            ..Fake::default()
+        };
+        block_on(withdraw(&unsent, &item, &ctx())).unwrap();
+        let item = super::super::item(id).unwrap();
+        assert_eq!(item.status, MoveStatus::Open);
+        assert_eq!(item.stuck, None);
+        let icp = ledger().pockets.icp;
+        assert_eq!(
+            (icp.reserved, icp.in_flight),
+            (usdc(1_000), TokenAmount::ZERO)
+        );
+    });
+}
+
 /// CR-07: a proposal whose order would be past its signing margin by the time the move is
 /// signed is passed over for the canister's own route: taken, it would only stop the move as
 /// stuck at its first signature.

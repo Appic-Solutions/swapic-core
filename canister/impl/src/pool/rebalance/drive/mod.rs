@@ -744,7 +744,8 @@ pub async fn withdraw(calls: &impl IcpCalls, item: &Move, ctx: &Ctx) -> Result<(
             .await
         {
             Ok(()) => {}
-            Err(CallError::Refused(why)) => {
+            // refused, or never sent: nothing approved, the move is refused and tries again
+            Err(CallError::Refused(why) | CallError::NotSent(why)) => {
                 return refused(
                     format!("the ckUSDC approval was refused: {why}"),
                     TokenAmount::ZERO,
@@ -757,7 +758,7 @@ pub async fn withdraw(calls: &impl IcpCalls, item: &Move, ctx: &Ctx) -> Result<(
     // the same account is their gas-price cap, which a standing one would lift
     match calls.approve(cketh, minter, gas, dedup).await {
         Ok(()) => {}
-        Err(CallError::Refused(why)) => {
+        Err(CallError::Refused(why) | CallError::NotSent(why)) => {
             return refused(
                 format!("the ckETH approval was refused: {why}"),
                 booked(usdc_low),
@@ -789,6 +790,11 @@ pub async fn withdraw(calls: &impl IcpCalls, item: &Move, ctx: &Ctx) -> Result<(
             }
             pool::log(&format!("ALERT: rebalance move {} stopped: {why}", item.id));
             record(PoolStep::MoveStuck { id: item.id, why }, ctx.now)
+        }
+        // never reached the minter: nothing burned, refused and tried again (never stopped as
+        // a minter's answer lost)
+        Err(ic::WithdrawFailure::NotSent(why)) => {
+            refused(format!("the minter's call was never sent: {why}"), booked(usdc_low))
         }
         Err(ic::WithdrawFailure::Unknown(why)) => Err(format!("the minter's call: {why}")),
     }
@@ -1216,6 +1222,8 @@ pub async fn resweep(calls: &impl IcpCalls, item: &Move, ctx: &Ctx) -> Result<()
             ctx.now,
         ),
         Err(CallError::Unknown(why)) => Err(format!("the sweep's answer was lost: {why}")),
+        // never sent: nothing moved, asked again
+        Err(CallError::NotSent(why)) => Err(format!("the sweep was never sent: {why}")),
         Err(error) => record(
             PoolStep::MoveStuck {
                 id: item.id,

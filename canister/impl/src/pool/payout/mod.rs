@@ -716,7 +716,8 @@ impl From<crate::storage::events::AppendError> for Stop {
 /// refusal, and an outcome the ledger can no longer tell, count toward the stop.
 pub(crate) fn call_stop(what: &str, error: CallError) -> Stop {
     match error {
-        CallError::Unknown(_) => Stop::Retry(format!("{what}: {error}")),
+        // asked again as it is; one never sent moved nothing
+        CallError::Unknown(_) | CallError::NotSent(_) => Stop::Retry(format!("{what}: {error}")),
         CallError::Refused(_) | CallError::Expired(_) => Stop::Failed(format!("{what}: {error}")),
     }
 }
@@ -1127,8 +1128,9 @@ async fn send_out(
                 })?;
             }
             // a refusal counts whatever its line does: one not recorded leaves the transfer
-            // asked, which only blocks a refund (the safe way)
-            if matches!(error, CallError::Refused(_)) {
+            // asked, which only blocks a refund (the safe way). One never sent is noted the
+            // same (it cannot have landed, on any ledger) and asked again, uncounted
+            if matches!(error, CallError::Refused(_) | CallError::NotSent(_)) {
                 if let Err(refused) =
                     pool_store::record_at(PoolStep::TransferRefused { r#ref: payout.id }, clock())
                 {
@@ -1670,8 +1672,9 @@ async fn swap_leg(
             )?;
             Ok((out, send))
         }
-        // the read just made, not the payout as it was before `SwapBegun`
-        Err(CallError::Refused(why)) => {
+        // the read just made, not the payout as it was before `SwapBegun`; a swap never sent
+        // never reached the pool, as a refused one
+        Err(CallError::Refused(why) | CallError::NotSent(why)) => {
             settle(
                 ledgers,
                 settings,

@@ -155,7 +155,8 @@ async fn transfer(id: u64, ask: IcpSweepAsk, ledger: Principal) -> Result<u64, S
             done();
             Ok(block)
         }
-        Err(CallError::Refused(why)) => {
+        // refused, or never sent: nothing moved, and nothing is asked again by itself
+        Err(CallError::Refused(why) | CallError::NotSent(why)) => {
             done();
             super::evm::taken_back(id, &why, Timestamp::from_nanos(ic_cdk::api::time()));
             Err(SweepError::Ledger(why))

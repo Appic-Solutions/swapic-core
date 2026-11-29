@@ -827,7 +827,11 @@ async fn pull(
             )?;
             Err(Stop::Failed(error.to_string()))
         }
-        Err(error @ CallError::Unknown(_)) => Err(Stop::Retry(format!("the pull: {error}"))),
+        // never sent: nothing pulled, asked again as the same pull (never undone for a moment's
+        // trouble)
+        Err(error @ (CallError::Unknown(_) | CallError::NotSent(_))) => {
+            Err(Stop::Retry(format!("the pull: {error}")))
+        }
     }
 }
 
@@ -1278,7 +1282,10 @@ async fn refund(
             },
             clock(),
         ),
-        Err(error @ CallError::Unknown(_)) => Err(Stop::Retry(format!("the refund: {error}"))),
+        // asked again as the same refund; one never sent moved nothing
+        Err(error @ (CallError::Unknown(_) | CallError::NotSent(_))) => {
+            Err(Stop::Retry(format!("the refund: {error}")))
+        }
         Err(error) => stop(
             payout.id,
             &format!("ALERT: the refund was refused: {error}"),
