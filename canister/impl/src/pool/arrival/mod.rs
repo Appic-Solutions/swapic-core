@@ -243,40 +243,55 @@ pub enum RunnerTransfer {
     },
 }
 
-/// The Runner's USDC transfers to the canister in `logs`, each classified, in log order.
+/// The Runner's USDC transfers to the canister in `logs`, each classified, in log order. A
+/// `PaidOut` explains the nearest transfer of its value before it not explained yet: the Runner
+/// logs a payout's transfer and then its `PaidOut`, with no transfer between. Any transfer
+/// explained by none is a fee step. So in a transaction that runs several orders (a bundle), a
+/// later order's payout never takes an earlier order's fee step of the same value, which would
+/// leave that order's burn with no fee and its arrival never finished.
 pub fn runner_transfers(
     logs: &[Log],
     usdc: EvmAddress,
     runner: EvmAddress,
     canister: EvmAddress,
 ) -> Vec<RunnerTransfer> {
-    let mut payouts: Vec<([u8; 32], TokenAmount)> = logs
+    let transfers: Vec<(u64, TokenAmount)> = logs
         .iter()
-        .filter(|log| log.is(runner, topics::paid_out()))
-        .filter(|log| log.topics.len() == 3 && log.topics[2] == canister.to_word())
-        .filter(|log| log.data.len() == 64 && log.data[..32] == usdc.to_word())
-        .map(|log| {
-            let amount: [u8; 32] = log.data[32..].try_into().expect("BUG: 64 bytes");
-            (log.topics[1], TokenAmount::from_be_bytes(amount))
-        })
-        .collect();
-    logs.iter()
         .filter(|log| log.is(usdc, topics::transfer()) && log.topics.len() == 3)
         .filter(|log| log.topics[1] == runner.to_word() && log.topics[2] == canister.to_word())
         .filter_map(|log| {
             let value: [u8; 32] = log.data.as_slice().try_into().ok()?;
             Some((log.index, TokenAmount::from_be_bytes(value)))
         })
-        .map(
-            |(index, amount)| match payouts.iter().position(|(_, paid)| *paid == amount) {
-                Some(at) => RunnerTransfer::Payout {
-                    index,
-                    id: payouts.remove(at).0,
-                    amount,
-                },
-                None => RunnerTransfer::Fee { index, amount },
-            },
-        )
+        .collect();
+    let mut explained: Vec<Option<[u8; 32]>> = vec![None; transfers.len()];
+    let payouts = logs
+        .iter()
+        .filter(|log| log.is(runner, topics::paid_out()))
+        .filter(|log| log.topics.len() == 3 && log.topics[2] == canister.to_word())
+        .filter(|log| log.data.len() == 64 && log.data[..32] == usdc.to_word());
+    for log in payouts {
+        let amount: [u8; 32] = log.data[32..].try_into().expect("BUG: 64 bytes");
+        let amount = TokenAmount::from_be_bytes(amount);
+        let nearest = transfers
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(at, (index, value))| {
+                *index < log.index && *value == amount && explained[*at].is_none()
+            })
+            .map(|(at, _)| at);
+        if let Some(at) = nearest {
+            explained[at] = Some(log.topics[1]);
+        }
+    }
+    transfers
+        .into_iter()
+        .zip(explained)
+        .map(|((index, amount), id)| match id {
+            Some(id) => RunnerTransfer::Payout { index, id, amount },
+            None => RunnerTransfer::Fee { index, amount },
+        })
         .collect()
 }
 

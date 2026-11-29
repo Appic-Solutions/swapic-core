@@ -1995,3 +1995,50 @@ fn an_across_deposit_into_the_pool_comes_from_bnb_chain_alone() {
     config.evm_chains.0.get_mut(&ChainId::BSC).unwrap().across = None;
     assert!(across_origins(&config, ChainId::BASE).is_empty());
 }
+
+/// In a transaction that runs several orders (a bundle), a later same-chain order's payout to
+/// the canister never takes an earlier order's fee step of the same value: a `PaidOut`
+/// explains the nearest transfer of its value before it, the one the Runner logged right
+/// before it. Before, the first transfer of the value took it, the earlier order's burn read
+/// as paying no fee, and its arrival was never finished or released.
+#[test]
+fn a_later_orders_payout_never_takes_an_earlier_orders_fee_step() {
+    let usdc = EvmAddress::new([0x83; 20]);
+    let runner = EvmAddress::new([0x7e; 20]);
+    let canister = EvmAddress::new([0x36; 20]);
+    let word = |address: EvmAddress| format!("0x{}", hex::encode(address.to_word()));
+    let transfer = |amount: u64| {
+        serde_json::json!({
+            "address": format!("0x{}", hex::encode(usdc.as_bytes())),
+            "topics": [format!("0x{}", hex::encode(topics::transfer())), word(runner), word(canister)],
+            "data": format!("0x{amount:064x}"),
+        })
+    };
+    let paid_out = |id: u8, amount: u64| {
+        serde_json::json!({
+            "address": format!("0x{}", hex::encode(runner.as_bytes())),
+            "topics": [format!("0x{}", hex::encode(topics::paid_out())),
+                       format!("0x{}", hex::encode([id; 32])), word(canister)],
+            "data": format!("0x{}{amount:064x}", hex::encode(usdc.to_word())),
+        })
+    };
+    // the victim's fee step, then the later order's payout of the same value and its PaidOut
+    let logs = logs_of(&serde_json::json!({
+        "logs": [transfer(150_000), transfer(150_000), paid_out(0x77, 150_000)]
+    }));
+    let read = runner_transfers(&logs, usdc, runner, canister);
+    assert_eq!(
+        read,
+        vec![
+            RunnerTransfer::Fee {
+                index: 0,
+                amount: TokenAmount::from(150_000_u32),
+            },
+            RunnerTransfer::Payout {
+                index: 1,
+                id: [0x77; 32],
+                amount: TokenAmount::from(150_000_u32),
+            },
+        ]
+    );
+}
