@@ -795,12 +795,15 @@ fn an_across_refund_waiting_for_its_fill_read_is_kept_aside_and_the_read_moves_o
             Some(vec![tx])
         );
         assert_eq!(payout(id).unwrap().reclaim, None, "nothing credited yet");
-        // read again while the payout still waits: kept aside
+        // read again while the payout still waits: kept aside, and read with the block it was
+        // logged in (K10 of the final review: a receipt too large to read whole is read from
+        // that block's logs again, never let go)
         block_on(backup(&base, &chain, now)).unwrap();
         assert_eq!(
             crate::storage::timer_state::get().across_refunds_waiting,
             Some(vec![tx])
         );
+        assert_eq!(base.blocks.borrow().last(), Some(&Some(BlockNumber::new(150))));
         // the payout reads unfilled: the next pass credits the refund kept aside, once
         record_at(
             PoolStep::PayoutUnfilled {
@@ -814,6 +817,7 @@ fn an_across_refund_waiting_for_its_fill_read_is_kept_aside_and_the_read_moves_o
         assert!(third.receipts >= 1, "the refund is read again");
         assert_eq!(payout(id).unwrap().reclaim, Some(Reclaim::Credited));
         assert_eq!(crate::storage::timer_state::get().across_refunds_waiting, None);
+        assert_eq!(crate::storage::timer_state::get().across_refund_blocks, None);
     });
 }
 

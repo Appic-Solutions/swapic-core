@@ -421,9 +421,10 @@ pub fn holds_back(found: &[arrival::Found]) -> (bool, Option<String>) {
     (unproven.is_some() || early, unproven)
 }
 
-/// Keeps the transaction `tx` of an Across refund aside, to be read again each pass: whether it
-/// is kept (it was already, or the set has room).
-fn keep_aside(tx: TxHash) -> bool {
+/// Keeps the transaction `tx` of an Across refund, logged in `block`, aside, to be read again
+/// each pass (from that block's logs if its receipt is too large to read whole): whether it is
+/// kept (it was already, or the set has room).
+fn keep_aside(tx: TxHash, block: BlockNumber) -> bool {
     crate::storage::timer_state::update(|state| {
         let waiting = state.across_refunds_waiting.get_or_insert_with(Vec::new);
         if waiting.contains(&tx) {
@@ -433,6 +434,10 @@ fn keep_aside(tx: TxHash) -> bool {
             return (false, false);
         }
         waiting.push(tx);
+        state
+            .across_refund_blocks
+            .get_or_insert_with(Default::default)
+            .insert(tx, block);
         (true, true)
     })
 }
@@ -450,9 +455,14 @@ async fn read_kept_aside(
         .across_refunds_waiting
         .unwrap_or_default();
     let mut gone = Vec::new();
+    let blocks = crate::storage::timer_state::get()
+        .across_refund_blocks
+        .unwrap_or_default();
     for tx in kept {
         report.receipts += 1;
-        let base = match reads.receipt(tx, None).await {
+        // the block it was logged in, so a receipt too large to read whole is read from its
+        // block's logs again (before, none: read once whole-or-logs, then let go)
+        let base = match reads.receipt(tx, blocks.get(&tx).copied()).await {
             Ok(base) => base,
             Err(PoolError::BadArrival(why)) => {
                 report.alert(format!(
@@ -485,8 +495,12 @@ async fn read_kept_aside(
         crate::storage::timer_state::update(|state| {
             let waiting = state.across_refunds_waiting.get_or_insert_with(Vec::new);
             waiting.retain(|tx| !gone.contains(tx));
+            if let Some(blocks) = state.across_refund_blocks.as_mut() {
+                blocks.retain(|tx, _| !gone.contains(tx));
+            }
             if waiting.is_empty() {
                 state.across_refunds_waiting = None;
+                state.across_refund_blocks = None;
             }
             ((), true)
         });
@@ -593,7 +607,7 @@ pub async fn backup(
                 .iter()
                 .any(|one| arrival::across_refund_waits(state, one, clock()))
         });
-        if refund_waits && !keep_aside(tx) {
+        if refund_waits && !keep_aside(tx, first.0) {
             report.alert(format!(
                 "ALERT: {} Across refunds wait for their payouts' fill reads already; the \
                  canister's read of Base stops before the one in {tx}",

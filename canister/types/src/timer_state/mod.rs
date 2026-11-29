@@ -190,6 +190,11 @@ pub struct TimerState {
     /// changed would be another transfer, a second refund. Dropped once answered.
     #[n(15)]
     pub refunds_asked: Option<BTreeMap<u64, crate::TokenAmount>>,
+    /// The block each Across refund kept aside (`across_refunds_waiting`) was logged in: a
+    /// receipt too large to read whole is read again from that block's logs. None for one kept
+    /// before this field existed.
+    #[n(16)]
+    pub across_refund_blocks: Option<BTreeMap<crate::hash::TxHash, crate::numeric::BlockNumber>>,
 }
 
 /// The most Across refunds the read of Base keeps aside: past it, the read stops before the

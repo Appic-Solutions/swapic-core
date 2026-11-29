@@ -1149,6 +1149,7 @@ fn timer_state_samples() -> Vec<Sample> {
             fee_catch_up: None,
             payout_failures: None,
             refunds_asked: None,
+            across_refund_blocks: None,
         },
     )]
 }
