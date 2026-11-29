@@ -551,6 +551,21 @@ pub fn pick(clock: impl Fn() -> Timestamp + Copy, start: &mut impl FnMut(Job) ->
     acted
 }
 
+/// Whether a payout at `status` with `legs` holds a sale that began and whose outcome is not
+/// known (no output, not undone): what a failed drive of it counts toward a human's stop.
+pub(crate) fn sale_unknown(
+    status: &types::pool::PayoutStatus,
+    legs: Option<&types::pool::PayoutProgress>,
+) -> bool {
+    *status == types::pool::PayoutStatus::Swapping
+        && legs.is_some_and(|legs| {
+            [Some(&legs.swap), legs.second.as_ref(), legs.back.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|leg| leg.begun && leg.out.is_none() && leg.undone.is_none())
+        })
+}
+
 /// One more failed drive of payout `id`: at [`types::pool::MAX_PAYOUT_ATTEMPTS`] in a row, its
 /// stop for a human (the count dropped with it), else none.
 pub(crate) fn stop_at_limit(id: u64, why: &str) -> Option<PoolStep> {
@@ -609,11 +624,19 @@ pub async fn run(
             Err(Stop::Retry(why)) | Err(Stop::Append(why)) => {
                 log(&format!("the pool payout {id} waits: {why}"))
             }
-            // counted: at the attempts a deposit's payout has, it stops for a human, never
-            // failing every pass for good (the pool it holds stays held: nothing is guessed)
+            // a sale that began and whose outcome is not known is counted: at the attempts a
+            // deposit's payout has, it stops for a human, never failing every pass for good
+            // (the pool it holds stays held: nothing is guessed). Any other failure (a pool's
+            // own refusal before a sale, one after the payout already ended) counts nothing
+            // and drops the count (before, every failure counted, and an unbegun sale a pool
+            // kept refusing stopped for a human where it would have been undone)
             Err(Stop::Failed(why)) => {
                 log(&format!("the pool payout {id} failed: {why}"));
-                if let Some(stopped) = stop_at_limit(id, &why) {
+                let unknown = pool_store::payout(id)
+                    .is_some_and(|payout| sale_unknown(&payout.status, payout.legs.as_ref()));
+                if !unknown {
+                    failed_again(id, false);
+                } else if let Some(stopped) = stop_at_limit(id, &why) {
                     acted += usize::from(record(stopped, clock()));
                 }
             }

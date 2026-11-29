@@ -1805,3 +1805,43 @@ fn a_drive_failing_every_pass_stops_for_a_human_at_the_attempts() {
             .is_some_and(|failures| failures.get(&7) == Some(&(attempts - 1))));
     });
 }
+
+/// K4 of the final review (2026-11-29): only a sale that began and whose outcome is not known
+/// counts toward a human's stop; an unbegun sale (a pool refusing its quote), a settled one, or
+/// a payout no longer swapping counts nothing. Before, every failed drive counted, and an
+/// unbegun sale a pool kept refusing stopped for a human where it would have been undone.
+#[test]
+fn only_a_begun_sale_of_unknown_outcome_counts_toward_a_stop() {
+    use types::pool::{PayoutProgress, PayoutStatus, SwapLeg};
+    let begun = SwapLeg {
+        begun: true,
+        ..SwapLeg::default()
+    };
+    let legs = |swap: SwapLeg| PayoutProgress {
+        swap,
+        ..PayoutProgress::default()
+    };
+    assert!(sale_unknown(&PayoutStatus::Swapping, Some(&legs(begun))));
+    assert!(!sale_unknown(&PayoutStatus::Swapping, Some(&legs(SwapLeg::default()))));
+    assert!(!sale_unknown(&PayoutStatus::Swapping, None));
+    let settled = SwapLeg {
+        out: Some(usdc(1)),
+        ..begun
+    };
+    assert!(!sale_unknown(&PayoutStatus::Swapping, Some(&legs(settled))));
+    let undone = SwapLeg {
+        undone: Some(TokenAmount::ZERO),
+        ..begun
+    };
+    assert!(!sale_unknown(&PayoutStatus::Swapping, Some(&legs(undone))));
+    assert!(!sale_unknown(
+        &PayoutStatus::Undoing("refunded".to_string()),
+        Some(&legs(begun))
+    ));
+    // the way back's own sale counts as the first's does
+    let back = PayoutProgress {
+        back: Some(begun),
+        ..PayoutProgress::default()
+    };
+    assert!(sale_unknown(&PayoutStatus::Swapping, Some(&back)));
+}
