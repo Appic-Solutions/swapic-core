@@ -1453,31 +1453,39 @@ pub async fn read_base_at(
             let Some(block) = block else {
                 return Err(unavailable(RpcError::AnswerTooLarge { cap }));
             };
-            let mut header_answer = rpc::rpc_batch_agreed(chain.chain, &[header], 4_096)
-                .await
-                .map_err(unavailable)?;
+            // the cap applies to the raw answer, before the transform keeps the header: a
+            // block's, its transaction hashes with it
+            let mut header_answer =
+                rpc::rpc_batch_agreed(chain.chain, &[header], rpc::MAX_BLOCK_ANSWER_BYTES)
+                    .await
+                    .map_err(unavailable)?;
             let header = header_answer
                 .pop()
                 .ok_or_else(|| PoolError::Unavailable("no head answer".to_string()))?
                 .map_err(unavailable)?;
-            // each page its own agreed outcall at the IC's own cap: one a griefer bloated
-            // (zero-value transfers to the canister, orders with long memos) is left out, and
-            // the pages a proof of another rail reads still answer
+            // each page its own agreed outcall at the IC's own cap, so a griefer must bloat one
+            // page past 2 MB (zero-value transfers to the canister, orders with long memos),
+            // not the whole receipt past 512 KiB
+            // every page read whole, or no proof: a receipt judged without a page it needs
+            // records a wrong outcome for good (before, a page too large was left out)
             let mut pages = Vec::new();
             for filter in proof_log_filters(chain, block) {
                 let calls = [("eth_getLogs", json!([filter]), Keep::Whole)];
-                match rpc::rpc_batch_agreed(chain.chain, &calls, MAX_LOG_PAGE_BYTES).await {
-                    Ok(mut answers) => pages.push(
-                        answers
-                            .pop()
-                            .ok_or_else(|| PoolError::Unavailable("no log answer".to_string()))?
-                            .map_err(unavailable)?,
-                    ),
-                    Err(RpcError::AnswerTooLarge { .. }) => crate::pool::log(&format!(
-                        "a log page of block {block} for {tx} is too large: left out"
-                    )),
-                    Err(error) => return Err(unavailable(error)),
-                }
+                let mut answers = rpc::rpc_batch_agreed(chain.chain, &calls, MAX_LOG_PAGE_BYTES)
+                    .await
+                    .map_err(|error| match error {
+                        RpcError::AnswerTooLarge { cap } => PoolError::BadArrival(format!(
+                            "a log page of block {block} is larger than the {cap} bytes the IC \
+                             answers: held for a human"
+                        )),
+                        error => unavailable(error),
+                    })?;
+                pages.push(
+                    answers
+                        .pop()
+                        .ok_or_else(|| PoolError::Unavailable("no log answer".to_string()))?
+                        .map_err(unavailable)?,
+                );
             }
             based_on_logs(tx, block, head, &pages, &header, chain)
         }
@@ -1490,7 +1498,7 @@ pub async fn read_base_at(
 const MAX_LOG_PAGE_BYTES: u64 = 2_000_000;
 
 /// The `eth_getLogs` filters of `block` that hold every log a pool arrival's proof reads on
-/// the pool chain, each narrow enough that one page bloated leaves the others readable: the
+/// the pool chain, each read in its own outcall at the IC's own cap: the
 /// USDC transfers to the canister minted (CCTP), from the Runner, from the SpokePool, and from
 /// anyone (a relayer's fill, a solver's); and the logs of CCTP's MessageTransmitter, the
 /// Runner, Swapic, Eco's Portal and Across's SpokePool, each its own.
