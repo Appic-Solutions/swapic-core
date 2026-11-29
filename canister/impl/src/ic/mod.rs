@@ -75,8 +75,12 @@ async fn ledger_call<
     })
 }
 
-/// What a reject of a ledger's `method` with `code` and `message` says: nothing moved, but for
-/// a fatal or unknown reject, which may hide a reply.
+/// What a reject of a ledger's `method` with `code` and `message` says: nothing moved when the
+/// system answered it (`SysTransient`: never delivered; `DestinationInvalid`: no such ledger);
+/// else as [`rejected`]. The ledger's own reject or trap (`CanisterReject`, `CanisterError`)
+/// may follow a transfer it committed before an await (DFINITY's ledger archives after one, a
+/// listed token's ledger may do anything): it may have run. Before, those were never sent, and
+/// a payout on a ledger that does not deduplicate was asked twice.
 pub(crate) fn ledger_rejected(
     code: ic_cdk::api::call::RejectionCode,
     message: &str,
@@ -84,10 +88,7 @@ pub(crate) fn ledger_rejected(
 ) -> CallError {
     use ic_cdk::api::call::RejectionCode;
     match code {
-        RejectionCode::CanisterReject
-        | RejectionCode::CanisterError
-        | RejectionCode::SysTransient
-        | RejectionCode::DestinationInvalid => {
+        RejectionCode::SysTransient | RejectionCode::DestinationInvalid => {
             CallError::NotSent(format!("{method}: {code:?}: {message}"))
         }
         _ => rejected(code, message, method),
@@ -99,7 +100,8 @@ pub(crate) fn ledger_rejected(
 const SEND_FAILED: &str = "Couldn't send message";
 
 /// What a reject of `method` (empty: none named) with `code` and `message` says of the call:
-/// it never ran (ic-cdk's failed send, or no such canister), or it may have.
+/// it never ran (ic-cdk's failed send, its `SysTransient` code and its text both: a callee may
+/// reject with that text itself; or no such canister), or it may have.
 pub(crate) fn rejected(
     code: ic_cdk::api::call::RejectionCode,
     message: &str,
@@ -110,7 +112,8 @@ pub(crate) fn rejected(
         "" => format!("{code:?}: {message}"),
         method => format!("{method}: {code:?}: {message}"),
     };
-    if message == SEND_FAILED || code == RejectionCode::DestinationInvalid {
+    let failed_send = message == SEND_FAILED && code == RejectionCode::SysTransient;
+    if failed_send || code == RejectionCode::DestinationInvalid {
         return CallError::NotSent(named);
     }
     CallError::Unknown(named)

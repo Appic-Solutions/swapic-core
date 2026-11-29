@@ -480,7 +480,12 @@ fn a_transfer_never_sent_is_asked_again_and_paid() {
         fake.quote.set(Some(TokenAmount::from(8_000_u32)));
         fake.swap_out.set(Some(TokenAmount::from(7_900_u32)));
         fake.transfer_not_sent.set(true);
-        assert!(block_on(drive_deposit(&fake, r#ref, clock, &open_pool)).is_err());
+        // counted, so a ledger that never takes it reaches a human with the attempts (K9 of
+        // the final review)
+        assert!(matches!(
+            block_on(drive_deposit(&fake, r#ref, clock, &open_pool)),
+            Err(Stop::Failed(why)) if why.contains("never sent")
+        ));
         let waiting = deposit(&r#ref).unwrap();
         assert!(!waiting.payout.sent.unwrap().lost.0, "never lost");
         assert!(waiting.payout.failed.is_none());

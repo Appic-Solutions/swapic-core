@@ -380,8 +380,13 @@ fn a_refusal_of_a_kind_not_known_is_no_refusal() {
 fn only_a_reject_that_ran_nothing_is_never_sent() {
     use ic_cdk::api::call::RejectionCode as Code;
     let not_sent = |error: CallError| matches!(error, CallError::NotSent(_));
-    for code in [Code::SysFatal, Code::SysTransient, Code::CanisterReject, Code::CanisterError] {
-        assert!(not_sent(rejected(code, SEND_FAILED, "m")), "{code:?} unsent");
+    assert!(not_sent(rejected(Code::SysTransient, SEND_FAILED, "m")));
+    // the failed send's text under another code is a callee's own words: it may have run
+    for code in [Code::SysFatal, Code::CanisterReject, Code::CanisterError] {
+        assert!(
+            matches!(rejected(code, SEND_FAILED, "m"), CallError::Unknown(_)),
+            "{code:?}"
+        );
     }
     assert!(not_sent(rejected(Code::DestinationInvalid, "no canister", "m")));
     for code in [
@@ -396,15 +401,11 @@ fn only_a_reject_that_ran_nothing_is_never_sent() {
             "{code:?} of any call may hide a run"
         );
     }
-    for code in [
-        Code::CanisterReject,
-        Code::CanisterError,
-        Code::SysTransient,
-        Code::DestinationInvalid,
-    ] {
+    for code in [Code::SysTransient, Code::DestinationInvalid] {
         assert!(not_sent(ledger_rejected(code, "a reject", "icrc1_transfer")), "{code:?}");
     }
-    for code in [Code::SysFatal, Code::Unknown] {
+    // the ledger's own reject or trap may follow a transfer it committed before an await
+    for code in [Code::SysFatal, Code::Unknown, Code::CanisterReject, Code::CanisterError] {
         assert!(matches!(
             ledger_rejected(code, "a reject", "icrc1_transfer"),
             CallError::Unknown(_)

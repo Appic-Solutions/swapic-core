@@ -1129,7 +1129,9 @@ async fn send_out(
             }
             // a refusal counts whatever its line does: one not recorded leaves the transfer
             // asked, which only blocks a refund (the safe way). One never sent is noted the
-            // same (it cannot have landed, on any ledger) and asked again, uncounted
+            // same (it cannot have landed, on any ledger) and counted too, so a ledger that
+            // never takes it (deleted, frozen) reaches a human with the payout's attempts
+            // (before, it was asked again every pass, uncounted, for good)
             if matches!(error, CallError::Refused(_) | CallError::NotSent(_)) {
                 if let Err(refused) =
                     pool_store::record_at(PoolStep::TransferRefused { r#ref: payout.id }, clock())
@@ -1139,6 +1141,9 @@ async fn send_out(
                         payout.id
                     ));
                 }
+            }
+            if let CallError::NotSent(why) = error {
+                return Err(Stop::Failed(format!("{what} was never sent: {why}")));
             }
             Err(call_stop(what, error))
         }
