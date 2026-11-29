@@ -88,6 +88,12 @@ pub async fn sweep(args: SweepIcpArgs) -> Result<SweepIcpOk, SweepError> {
     // from here to the line no await: what is checked is what the line is written on
     require_not_halted().map_err(SweepError::Guard)?;
     let (id, from_pool_fees) = read_state(|state| -> Result<_, SweepError> {
+        if let Some(earlier) = pending(&timer_state::get().icp_sweeps, asset) {
+            return Err(SweepError::Busy(format!(
+                "sweep {earlier}'s transfer of this asset was never answered: it is asked \
+                 again first"
+            )));
+        }
         if let Some(why) = super::busy(state, asset) {
             return Err(SweepError::Busy(why));
         }
@@ -175,9 +181,36 @@ async fn transfer(id: u64, ask: IcpSweepAsk, ledger: Principal) -> Result<u64, S
     }
 }
 
-/// The hourly pass's retry of every ICP sweep whose answer was lost.
+/// The sweep of `asset` whose transfer is still asked again, if one is: a second sweep of the
+/// asset waits for it, or the late retry of the first could send what the second already
+/// took, out of what users' swaps hold. Before, nothing waited.
+pub(crate) fn pending(
+    asks: &std::collections::BTreeMap<u64, IcpSweepAsk>,
+    asset: SweepAsset,
+) -> Option<u64> {
+    asks.iter()
+        .find(|(_, ask)| ask.asset == asset)
+        .map(|(id, _)| *id)
+}
+
+/// Why a lost sweep's transfer is not asked again now, if it is not: the canister is halted,
+/// or its asset holds users' money (the door's own `busy` rule). Before, the hourly retry
+/// asked whatever held.
+pub(crate) fn retry_held(halted: bool, busy: Option<String>) -> Option<String> {
+    if halted {
+        return Some("the canister is halted".to_string());
+    }
+    busy
+}
+
+/// The hourly pass's retry of every ICP sweep whose answer was lost, while nothing holds it.
 pub async fn retry_lost() {
     for (id, ask) in timer_state::get().icp_sweeps {
+        let busy = read_state(|state| super::busy(state, ask.asset));
+        if let Some(why) = retry_held(require_not_halted().is_err(), busy) {
+            crate::pool::log(&format!("the sweep {id}'s transfer waits: {why}"));
+            continue;
+        }
         let Ok(ledger) = ledger_of(ask.asset) else {
             continue;
         };
@@ -186,3 +219,6 @@ pub async fn retry_lost() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
