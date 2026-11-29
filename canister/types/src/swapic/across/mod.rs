@@ -344,7 +344,6 @@ pub fn fit_step(step: &Step, amount: U256) -> Result<Step, StepError> {
     Ok(fitted.step())
 }
 
-/// Where the one Across step of an order stands, by its selector; None for none, or for two.
 /// The fill deadline of the one Across deposit `steps` make, read from its `swapAndBridge`
 /// call alone (no pins): what a payout whose deposit was never read off its receipt is owed
 /// back after.
@@ -355,6 +354,7 @@ pub fn fill_deadline_in(steps: &[Step]) -> Option<u32> {
         .map(|call| call.swapAndDepositData.depositData.fillDeadline)
 }
 
+/// Where the one Across step of an order stands, by its selector; None for none, or for two.
 pub fn across_step_at(steps: &[Step]) -> Option<usize> {
     let mut at = steps
         .iter()

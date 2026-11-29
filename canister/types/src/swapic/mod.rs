@@ -728,7 +728,6 @@ pub fn allowance_calldata(owner: EvmAddress, spender: EvmAddress) -> Vec<u8> {
     .abi_encode()
 }
 
-/// `Swapic.runFor(order, auth)`: the canister's relay of a gasless order.
 /// The order a `runFor(order, auth)` call carries, decoded canonically, an Across relay's
 /// integrator suffix after it left out (Solidity ignores trailing calldata,
 /// `across::integrator_suffix`): none for calldata of any other call.
@@ -749,6 +748,7 @@ pub fn order_of_run_for(calldata: &[u8]) -> Option<Order> {
     })
 }
 
+/// `Swapic.runFor(order, auth)`: the canister's relay of a gasless order.
 pub fn run_for_calldata(order: &Order, auth: &GaslessAuth) -> Vec<u8> {
     runForCall {
         order: order.clone(),

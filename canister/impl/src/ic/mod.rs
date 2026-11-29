@@ -53,10 +53,10 @@ async fn call<
         .map_err(|(code, message)| rejected(code, &message, ""))
 }
 
-/// A call to an ICRC ledger, whose every update runs in one message: a reject the system or
-/// the ledger gave says the call never ran, or ran and was rolled back, so nothing moved
-/// (`NotSent`); the reply is decoded apart, so a reply that came back and does not decode
-/// (the ledger ran) is `Unknown`, never mistaken for a ledger's `CanisterError`.
+/// A call to an ICRC ledger: a reject the system gave before delivering it says it never ran
+/// (`NotSent`, [`ledger_rejected`]); the ledger's own reject or trap may follow a transfer it
+/// committed before an await (`Unknown`); the reply is decoded apart, so a reply that came back
+/// and does not decode (the ledger ran) is `Unknown` too.
 async fn ledger_call<
     A: candid::utils::ArgumentEncoder,
     R: for<'de> candid::utils::ArgumentDecoder<'de>,
@@ -875,7 +875,7 @@ fn transfer_outcome(answer: Result<Nat, TransferError>) -> Result<u64, CallError
     match answer {
         Ok(block) => Ok(nat_u64(&block)),
         Err(TransferError::Duplicate { duplicate_of }) => Ok(nat_u64(&duplicate_of)),
-        // the ledger's own answer that it did nothing now (ICRC-1): asked again, never counted
+        // the ledger's own answer that it did nothing now (ICRC-1): asked again, uncounted
         Err(TransferError::TemporarilyUnavailable) => Err(CallError::NotSent(
             "the ledger is temporarily unavailable".to_string(),
         )),
@@ -911,7 +911,7 @@ pub async fn icrc2_transfer_from(
     match answer {
         Ok(block) => Ok(nat_u64(&block)),
         Err(TransferFromError::Duplicate { duplicate_of }) => Ok(nat_u64(&duplicate_of)),
-        // the ledger's own answer that it did nothing now (ICRC-2): asked again, never counted
+        // the ledger's own answer that it did nothing now (ICRC-2): asked again, uncounted
         Err(TransferFromError::TemporarilyUnavailable) => Err(CallError::NotSent(
             "the ledger is temporarily unavailable".to_string(),
         )),
