@@ -2195,19 +2195,46 @@ fn a_receipt_too_large_is_rebuilt_from_its_blocks_logs() {
         receipt_from_logs(TxHash::new([0x55; 32]), whole.block, &pages),
         Err(PoolError::BadArrival(_))
     ));
-    // the filters ask exactly the block, the canister's USDC transfers, and the emitters
-    let [usdc, emitters] = proof_log_filters(&pool, whole.block);
+    // the filters ask exactly the block, each its own page (K11 of the final review: one page
+    // a griefer bloats leaves the others readable): the canister's USDC transfers minted, from
+    // the Runner, from the SpokePool and from anyone, then each emitter's logs
+    let filters = proof_log_filters(&pool, whole.block);
     let at = format!("0x{:x}", whole.block.get());
-    assert_eq!((usdc["fromBlock"].clone(), usdc["toBlock"].clone()), (json!(at), json!(at)));
-    assert_eq!(usdc["topics"][2], json!(hex0x(&canister.to_word())));
-    let named: Vec<String> = emitters["address"]
-        .as_array()
-        .unwrap()
+    assert!(filters
         .iter()
-        .map(|one| one.as_str().unwrap().to_lowercase())
+        .all(|f| f["fromBlock"] == json!(at) && f["toBlock"] == json!(at)));
+    let usdc = pool.usdc.to_string();
+    let senders: Vec<Value> = filters
+        .iter()
+        .filter(|f| f["address"] == json!(usdc))
+        .map(|f| {
+            assert_eq!(f["topics"][2], json!(hex0x(&canister.to_word())));
+            f["topics"][1].clone()
+        })
         .collect();
-    assert!(named.contains(&"0x09aea4b2242abc8bb4bb78d537a67a245a7bec64".to_string()));
-    assert!(named.contains(&pool.transmitter.to_string().to_lowercase()));
+    assert_eq!(
+        senders,
+        [
+            json!(hex0x(&EvmAddress::ZERO.to_word())),
+            json!(hex0x(&pool.runner.to_word())),
+            json!(hex0x(
+                &address("0x09aea4b2242abc8bb4bb78d537a67a245a7bec64").to_word()
+            )),
+            Value::Null,
+        ]
+    );
+    let emitters: Vec<String> = filters
+        .iter()
+        .filter(|f| f["address"] != json!(usdc))
+        .map(|f| f["address"].as_str().unwrap().to_lowercase())
+        .collect();
+    assert_eq!(
+        emitters.len(),
+        3 + usize::from(pool.eco_portal.is_some()) + 1,
+        "the transmitter, the Runner, Swapic, the Portal where Eco is on, the SpokePool"
+    );
+    assert!(emitters.contains(&"0x09aea4b2242abc8bb4bb78d537a67a245a7bec64".to_string()));
+    assert!(emitters.contains(&pool.transmitter.to_string().to_lowercase()));
 }
 
 /// The rebuilt receipt is judged at the depth counted from the block every node agreed on,
@@ -2221,13 +2248,20 @@ fn a_rebuilt_receipt_is_judged_on_the_agreed_header() {
     let logs = Value::Array(raw["logs"].as_array().unwrap().clone());
     let head = BlockNumber::new(whole.block.get() + 1_000);
     let header = |number: BlockNumber| {
-        Ok(json!({"number": format!("0x{:x}", number.get()), "hash": "0xab", "timestamp": "0x6ad5e897"}))
+        json!({"number": format!("0x{:x}", number.get()), "hash": "0xab", "timestamp": "0x6ad5e897"})
     };
-    let answers = |header| vec![Ok(logs.clone()), Ok(Value::Array(vec![])), header];
-    let judged = based_on_logs(whole.tx, whole.block, head, answers(header(named_block(head))), &base());
+    let pages = [logs.clone(), Value::Array(vec![])];
+    let judged = based_on_logs(
+        whole.tx,
+        whole.block,
+        head,
+        &pages,
+        &header(named_block(head)),
+        &base(),
+    );
     assert_eq!(judged.map(|receipt| receipt.logs), Ok(whole.logs.clone()));
     assert!(matches!(
-        based_on_logs(whole.tx, whole.block, head, answers(Ok(Value::Null)), &base()),
+        based_on_logs(whole.tx, whole.block, head, &pages, &Value::Null, &base()),
         Err(PoolError::Unavailable(_))
     ));
 }

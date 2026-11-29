@@ -1453,42 +1453,79 @@ pub async fn read_base_at(
             let Some(block) = block else {
                 return Err(unavailable(RpcError::AnswerTooLarge { cap }));
             };
-            let [usdc, others] = proof_log_filters(chain, block);
-            let calls = [
-                ("eth_getLogs", json!([usdc]), Keep::Whole),
-                ("eth_getLogs", json!([others]), Keep::Whole),
-                header,
-            ];
-            let answers = rpc::rpc_batch_agreed(chain.chain, &calls, MAX_RECEIPT_BYTES)
+            let mut header_answer = rpc::rpc_batch_agreed(chain.chain, &[header], 4_096)
                 .await
                 .map_err(unavailable)?;
-            based_on_logs(tx, block, head, answers, chain)
+            let header = header_answer
+                .pop()
+                .ok_or_else(|| PoolError::Unavailable("no head answer".to_string()))?
+                .map_err(unavailable)?;
+            // each page its own agreed outcall at the IC's own cap: one a griefer bloated
+            // (zero-value transfers to the canister, orders with long memos) is left out, and
+            // the pages a proof of another rail reads still answer
+            let mut pages = Vec::new();
+            for filter in proof_log_filters(chain, block) {
+                let calls = [("eth_getLogs", json!([filter]), Keep::Whole)];
+                match rpc::rpc_batch_agreed(chain.chain, &calls, MAX_LOG_PAGE_BYTES).await {
+                    Ok(mut answers) => pages.push(
+                        answers
+                            .pop()
+                            .ok_or_else(|| PoolError::Unavailable("no log answer".to_string()))?
+                            .map_err(unavailable)?,
+                    ),
+                    Err(RpcError::AnswerTooLarge { .. }) => crate::pool::log(&format!(
+                        "a log page of block {block} for {tx} is too large: left out"
+                    )),
+                    Err(error) => return Err(unavailable(error)),
+                }
+            }
+            based_on_logs(tx, block, head, &pages, &header, chain)
         }
         Err(error) => Err(unavailable(error)),
     }
 }
 
-/// The two `eth_getLogs` filters of `block` that hold every log a pool arrival's proof reads
-/// on the pool chain: the USDC transfers to the canister, and every log of Swapic, the
-/// Runner, CCTP's MessageTransmitter, Eco's Portal and Across's SpokePool there.
-pub fn proof_log_filters(chain: &PoolChain, block: BlockNumber) -> [Value; 2] {
+/// The most one page of a receipt rebuilt from its block's logs may be: the IC's own cap on an
+/// outcall's answer.
+const MAX_LOG_PAGE_BYTES: u64 = 2_000_000;
+
+/// The `eth_getLogs` filters of `block` that hold every log a pool arrival's proof reads on
+/// the pool chain, each narrow enough that one page bloated leaves the others readable: the
+/// USDC transfers to the canister minted (CCTP), from the Runner, from the SpokePool, and from
+/// anyone (a relayer's fill, a solver's); and the logs of CCTP's MessageTransmitter, the
+/// Runner, Swapic, Eco's Portal and Across's SpokePool, each its own.
+pub fn proof_log_filters(chain: &PoolChain, block: BlockNumber) -> Vec<Value> {
     let at = format!("0x{:x}", block.get());
-    let mut emitters = vec![chain.swapic, chain.runner, chain.transmitter];
-    emitters.extend(chain.eco_portal);
-    emitters.extend(chain.across.as_ref().map(|across| across.spoke_pool));
-    [
+    let to_canister = |from: Option<EvmAddress>| {
         json!({
             "address": chain.usdc.to_string(),
-            "topics": [hex0x(&topics::transfer()), null, hex0x(&chain.canister.to_word())],
+            "topics": [
+                hex0x(&topics::transfer()),
+                from.map(|from| hex0x(&from.to_word())),
+                hex0x(&chain.canister.to_word()),
+            ],
             "fromBlock": at,
             "toBlock": at,
-        }),
+        })
+    };
+    let logs_of = |emitter: EvmAddress| {
         json!({
-            "address": emitters.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "address": emitter.to_string(),
             "fromBlock": at,
             "toBlock": at,
-        }),
-    ]
+        })
+    };
+    let spoke_pool = chain.across.as_ref().map(|across| across.spoke_pool);
+    let mut filters = vec![
+        to_canister(Some(EvmAddress::ZERO)),
+        to_canister(Some(chain.runner)),
+    ];
+    filters.extend(spoke_pool.map(|spoke| to_canister(Some(spoke))));
+    filters.push(to_canister(None));
+    filters.extend([chain.transmitter, chain.runner, chain.swapic].map(logs_of));
+    filters.extend(chain.eco_portal.map(logs_of));
+    filters.extend(spoke_pool.map(logs_of));
+    filters
 }
 
 /// `tx`'s receipt in `block` as far as a proof reads it, from the agreed `eth_getLogs`
@@ -1539,36 +1576,23 @@ pub fn receipt_from_logs(
     })
 }
 
-/// [`based`] on the agreed answers of [`proof_log_filters`] and the header of the block named
-/// from `head`: the receipt they rebuild, its depth counted from that agreed block.
+/// [`based`] on the agreed `pages` of [`proof_log_filters`] and the agreed `header` of the
+/// block named from `head`: the receipt they rebuild, its depth counted from that agreed block.
 pub fn based_on_logs(
     tx: TxHash,
     block: BlockNumber,
     head: BlockNumber,
-    answers: Vec<Result<Value, RpcError>>,
+    pages: &[Value],
+    header: &Value,
     chain: &PoolChain,
 ) -> Result<Receipt, PoolError> {
     let named = named_block(head);
-    let mut answers = answers.into_iter();
-    let mut pages = Vec::new();
-    for _ in 0..2 {
-        pages.push(
-            answers
-                .next()
-                .ok_or_else(|| PoolError::Unavailable("no log answer".to_string()))?
-                .map_err(unavailable)?,
-        );
-    }
-    let header = answers
-        .next()
-        .ok_or_else(|| PoolError::Unavailable("no head answer".to_string()))?
-        .map_err(unavailable)?;
-    if crate::agreed::Header::parse(&header).map(|header| header.number) != Some(named) {
+    if crate::agreed::Header::parse(header).map(|header| header.number) != Some(named) {
         return Err(PoolError::Unavailable(
             "the head is not a block every node sees yet".to_string(),
         ));
     }
-    let receipt = receipt_from_logs(tx, block, &pages)?;
+    let receipt = receipt_from_logs(tx, block, pages)?;
     let largest = receipt
         .transfers_to(chain)
         .into_iter()
