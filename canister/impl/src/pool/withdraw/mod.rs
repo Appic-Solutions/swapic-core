@@ -133,14 +133,15 @@ pub fn plan<S: Store>(
         .as_ref()
         .ok_or_else(|| PoolError::Closed("the pool has no settings".to_string()))?;
     // as many open withdrawals per staker as open registrations per payer: a staker's many
-    // tiny withdrawals never crowd the queue and the log
-    let open = state
-        .store()
-        .pool_payouts()
+    // tiny withdrawals never crowd the queue and the log. Read from the open payouts alone
+    // (before, every payout ever recorded was decoded on every request, a stranger's too)
+    let open = ledger
+        .lines()
+        .open
         .iter()
-        .filter(|(_, payout)| {
+        .filter_map(|id| state.store().pool_payout(*id))
+        .filter(|payout| {
             matches!(&payout.kind, PayoutKind::Withdrawal(w) if w.staker == request.staker)
-                && !payout.status.is_final()
         })
         .count();
     if open >= settings.max_open_per_payer as usize {
