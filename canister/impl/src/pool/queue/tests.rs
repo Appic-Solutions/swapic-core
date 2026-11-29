@@ -1776,3 +1776,32 @@ fn the_across_stops_read_as_plain_sentences() {
         assert!(why.starts_with("ALERT: ") && why.ends_with("for a human"), "{why}");
     }
 }
+
+/// An ICP swap whose drive fails every pass (a begun sale whose outcome is unknown, say) stops
+/// for a human at a deposit's payout's attempts, with an alert, instead of failing for good;
+/// a drive that goes through starts the count again. Before, nothing counted, and the payout
+/// stayed Swapping for good.
+#[test]
+fn a_drive_failing_every_pass_stops_for_a_human_at_the_attempts() {
+    on_fresh_memory(|| {
+        crate::storage::init();
+        let attempts = types::pool::MAX_PAYOUT_ATTEMPTS;
+        for _ in 1..attempts {
+            assert_eq!(stop_at_limit(7, "the ICPSwap swap's outcome is unknown"), None);
+        }
+        let stopped = stop_at_limit(7, "the ICPSwap swap's outcome is unknown");
+        assert!(matches!(
+            stopped,
+            Some(PoolStep::PayoutStopped { id: 7, ref why }) if why.starts_with("ALERT")
+        ));
+        // counted afresh after the stop, and after a drive that went through
+        assert_eq!(stop_at_limit(7, "again"), None);
+        failed_again(7, false);
+        for _ in 1..attempts {
+            assert_eq!(stop_at_limit(7, "again"), None);
+        }
+        assert!(crate::storage::timer_state::get()
+            .payout_failures
+            .is_some_and(|failures| failures.get(&7) == Some(&(attempts - 1))));
+    });
+}

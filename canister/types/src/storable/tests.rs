@@ -1147,6 +1147,7 @@ fn timer_state_samples() -> Vec<Sample> {
             pulls_to_check: None,
             across_refunds_waiting: None,
             fee_catch_up: None,
+            payout_failures: None,
         },
     )]
 }

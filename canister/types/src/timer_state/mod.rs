@@ -180,6 +180,11 @@ pub struct TimerState {
     /// booked. None until the upgrade that starts it, and it stays when it is done.
     #[n(13)]
     pub fee_catch_up: Option<FeeCatchUp>,
+    /// Each ICP swap payout's drives failed in a row (a begun sale whose outcome is unknown,
+    /// say): at [`crate::pool::MAX_PAYOUT_ATTEMPTS`] it stops for a human, as a deposit's
+    /// payout does. Dropped once a drive goes through, or it stops.
+    #[n(14)]
+    pub payout_failures: Option<BTreeMap<u64, u32>>,
 }
 
 /// The most Across refunds the read of Base keeps aside: past it, the read stops before the
