@@ -129,11 +129,9 @@ fn a_routed_move_signs_its_pinned_order_again_only_within_its_deadline_and_rever
         next(&routed, at(0), false, FILL_WAIT),
         Next::Stuck(_)
     ));
+    // past its deadline, whether it ran is read before it routes again
     routed.reverts = Some(1);
-    assert!(matches!(
-        next(&routed, at(3_500), false, FILL_WAIT),
-        Next::Stuck(_)
-    ));
+    assert_eq!(next(&routed, at(3_500), false, FILL_WAIT), Next::Expired);
 }
 
 /// Prod, 2026-11-08: a move that could not sign for an hour stopped on its order's deadline, and
@@ -166,10 +164,27 @@ fn a_move_never_signed_takes_a_fresh_order_past_its_deadline() {
     routed.stuck = None;
     routed.tx_hash = Some(TxHash::new([2; 32]));
     routed.reverted_block = Some(BlockNumber::new(500));
+    // signed and reverted in a known block: whether it ran is read past its deadline
+    assert_eq!(next(&routed, at(3_480), false, FILL_WAIT), Next::Expired);
+    routed.reverted_block = None;
     assert!(matches!(
         next(&routed, at(3_480), false, FILL_WAIT),
         Next::Stuck(why) if why.contains("deadline")
     ));
+}
+
+/// A move whose signed order reverted and expired: unrun at an agreed block past its deadline,
+/// it routes again; run after all, a human decides; not read, asked again. Before, every such
+/// move stopped for good, and its only other exit wrote its amount off the stakers while its
+/// USDC sat at the canister's address.
+#[test]
+fn an_expired_order_read_unrun_routes_the_move_again() {
+    assert_eq!(expired_step(7, Ok(false)), Ok(PoolStep::MoveUnfilled { id: 7 }));
+    assert!(matches!(
+        expired_step(7, Ok(true)),
+        Ok(PoolStep::MoveStuck { id: 7, ref why }) if why.contains("ran after all")
+    ));
+    assert!(expired_step(7, Err("no agreement".to_string())).is_err());
 }
 
 #[test]

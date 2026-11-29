@@ -1109,3 +1109,56 @@ fn a_late_landing_lifts_a_withdrawals_stop() {
     assert_eq!(item.stuck, None);
     assert!(item.routable());
 }
+
+/// A move whose signed order reverted and expired unrun goes back to be routed afresh, from
+/// where it was routed: a Base to ICP move open in the Base pocket, an ICP to Base one at the
+/// canister's Ethereum address, every pocket where it was. Before, only an unfilled Eco
+/// intent routed again, and such a move stopped for good.
+#[test]
+fn a_reverted_order_that_expired_unrun_is_routed_again() {
+    let mut world = World::new();
+    let down = world.open(MoveDirection::BaseToIcp, usdc(700), false);
+    let routed = |id, number| PoolStep::MoveRouted {
+        id,
+        route: own(),
+        order: order(number),
+        scan_from: None,
+    };
+    // not before it reverted in a known block
+    world.step(routed(down, 3)).unwrap();
+    world.step(signed(down, ChainId::BASE)).unwrap();
+    assert!(world.step(PoolStep::MoveUnfilled { id: down }).is_err());
+    world
+        .step(PoolStep::MoveReverted {
+            id: down,
+            block: Some(BlockNumber::new(40)),
+        })
+        .unwrap();
+    let pockets = world.ledger().pockets;
+    world.step(PoolStep::MoveUnfilled { id: down }).unwrap();
+    let item = world.item(down);
+    assert_eq!(item.status, MoveStatus::Open);
+    assert_eq!((item.order.clone(), item.tx_hash, item.reverted_block), (None, None, None));
+    assert_eq!(world.ledger().pockets, pockets);
+    // routed afresh, which a signed order refused before
+    world.step(routed(down, 4)).unwrap();
+    assert_eq!(world.item(down).order, Some(order(4)));
+    // a stopped move waits for a controller's retry first
+    world.step(signed(down, ChainId::BASE)).unwrap();
+    world
+        .step(PoolStep::MoveReverted {
+            id: down,
+            block: Some(BlockNumber::new(41)),
+        })
+        .unwrap();
+    world
+        .step(PoolStep::MoveStuck {
+            id: down,
+            why: "its order's deadline passed before it ran".to_string(),
+        })
+        .unwrap();
+    assert!(world.step(PoolStep::MoveUnfilled { id: down }).is_err());
+    world.step(PoolStep::MoveRetried { id: down }).unwrap();
+    world.step(PoolStep::MoveUnfilled { id: down }).unwrap();
+    assert_eq!(world.item(down).status, MoveStatus::Open);
+}

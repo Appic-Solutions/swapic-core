@@ -195,6 +195,9 @@ pub enum Next {
     /// ICP to Base by Eco, past its route's deadline with no arrival: read the destination
     /// Portal (never filled?) and the source's reward (refunded to the canister?).
     Unfilled,
+    /// Its signed order reverted and its deadline passed: read at an agreed block past the
+    /// deadline whether it ran, and route afresh when it did not (it never can again).
+    Expired,
     Stuck(String),
 }
 
@@ -249,11 +252,16 @@ pub fn next(item: &Move, now: Timestamp, in_flight: bool, fill_wait: Duration) -
             let again = item.tx_hash.is_some();
             if now.as_secs().get().saturating_add(SIGN_MARGIN_S) >= deadline {
                 // an order never signed can never run, so a fresh one takes its place; a signed
-                // one may have run, and a human decides
-                return if again {
-                    Next::Stuck("its order's deadline passed before it ran".to_string())
-                } else {
-                    Next::Route
+                // one that reverted is read past its deadline, and routed afresh once it did
+                // not run; one whose revert carries no block cannot be read, and a human
+                // decides. Before, every reverted one stopped for good past its deadline,
+                // its only other exit writing its amount off while the USDC sat at the canister
+                return match (again, item.reverted_block) {
+                    (false, _) => Next::Route,
+                    (true, Some(_)) => Next::Expired,
+                    (true, None) => {
+                        Next::Stuck("its order's deadline passed before it ran".to_string())
+                    }
                 };
             }
             // whether a reverted order ran is read only at or after the block it reverted
@@ -376,7 +384,51 @@ async fn act(item: &Move, step: Next, now: Timestamp) -> Result<(), String> {
         Next::Sweep => sweep(&Live, item, &ctx).await,
         Next::Resweep => resweep(&Live, item, &ctx).await,
         Next::Unfilled => unfilled(item, &ctx).await,
+        Next::Expired => expired(item, now).await,
     }
+}
+
+/// The step of a move whose signed order reverted and whose deadline passed, from whether
+/// Swapic ran it, read at an agreed block (`ran`): never, and it routes again; it did, and a
+/// human decides; not read now, ask again. None before a block past its deadline is agreed
+/// on (`fill_wait`): one read earlier could miss a run after it.
+pub fn expired_step(id: u64, ran: Result<bool, String>) -> Result<PoolStep, String> {
+    match ran {
+        Ok(false) => Ok(PoolStep::MoveUnfilled { id }),
+        Ok(true) => Ok(PoolStep::MoveStuck {
+            id,
+            why: "its reverted order ran after all".to_string(),
+        }),
+        Err(why) => Err(format!("Swapic's record of the order was not read: {why}")),
+    }
+}
+
+/// [`Next::Expired`]: once a block past the order's deadline is agreed on, whether Swapic ran
+/// it, at a block at or after its revert.
+async fn expired(item: &Move, now: Timestamp) -> Result<(), String> {
+    let pool_chain = config::get()
+        .pool_chain
+        .ok_or("no pool chain is configured")?;
+    let chain = order_chain(item, pool_chain);
+    let pinned = item.order.as_ref().ok_or("the move pinned no order")?;
+    let after = item
+        .reverted_block
+        .ok_or("its order reverted in no recorded block")?;
+    let past = pinned
+        .deadline_s
+        .saturating_add(crate::agreed::fill_wait_on(chain).as_secs());
+    if now.as_secs().get() <= past {
+        return Ok(());
+    }
+    let ran = crate::agreed::ran(chain, pinned.order_id, after).await;
+    let step = expired_step(item.id, ran)?;
+    if matches!(step, PoolStep::MoveUnfilled { .. }) {
+        pool::log(&format!(
+            "rebalance: move {}'s reverted order expired unrun: routed again",
+            item.id
+        ));
+    }
+    record(step, now)
 }
 
 /// The settings, the pool chain and the canister's address, as a step needs them.

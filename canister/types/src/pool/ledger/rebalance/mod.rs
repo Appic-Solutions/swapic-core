@@ -377,7 +377,13 @@ impl PoolLedger {
                     && item.status == MoveStatus::Burned
                     && item.route.is_some_and(|route| route.is_eco())
                     && item.intent.is_some();
-                if !unfilled {
+                // a signed order that reverted in a known block, read unrun past its deadline
+                // by the canister: it never runs again
+                let expired = item.status == MoveStatus::Routed
+                    && item.tx_hash.is_some()
+                    && item.reverted_block.is_some()
+                    && item.stuck.is_none();
+                if !unfilled && !expired {
                     return Err(not_from("MoveUnfilled", &item));
                 }
                 Ok(())
@@ -780,9 +786,18 @@ impl PoolLedger {
                 item.proposal = None;
                 item.intent = None;
                 item.tx_hash = None;
+                item.reverted_block = None;
                 item.window_ends = None;
                 item.reverts = None;
-                item.status = MoveStatus::Landed;
+                // back to where it was routed from: a Base to ICP move whose first order never
+                // ran is open in the Base pocket, any other is at the canister's Ethereum
+                // address
+                item.status = if item.direction == MoveDirection::BaseToIcp && item.landed.is_none()
+                {
+                    MoveStatus::Open
+                } else {
+                    MoveStatus::Landed
+                };
                 item.since = at;
                 Some(item)
             }
