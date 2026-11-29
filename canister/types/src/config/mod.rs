@@ -20,6 +20,9 @@ use thiserror::Error;
 /// tight bound fails at set time rather than when the timer is wired.
 pub const MAX_TIMER_INTERVAL: Duration = Duration::from_secs(31_536_000);
 
+/// The least interval between the pockets' balance checks: a minute.
+pub const MIN_BOOKS_CHECK_INTERVAL: Duration = Duration::from_secs(60);
+
 /// The longest the engine's backstop waits between two drives while work is open, whatever
 /// `backstop_interval` says.
 pub const ENGINE_EVERY_MAX: Duration = Duration::from_secs(60);
@@ -907,6 +910,14 @@ impl Config {
             });
         }
         let interval = self.books_check_interval.0;
+        // zero would read both pockets' balances on every tick
+        if interval < MIN_BOOKS_CHECK_INTERVAL {
+            return Err(ConfigError::DurationBelowFloor {
+                field: "books_check_interval_s",
+                duration: interval,
+                floor: MIN_BOOKS_CHECK_INTERVAL,
+            });
+        }
         if interval > MAX_TIMER_INTERVAL {
             return Err(ConfigError::TimerIntervalTooLong {
                 field: "books_check_interval_s",

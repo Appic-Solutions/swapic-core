@@ -180,6 +180,34 @@ fn the_backstop_drives_on_the_configured_interval() {
     assert_eq!(with(Duration::ZERO), Duration::from_secs(1));
 }
 
+/// A check interval under a minute is refused: zero passed before, and read both pockets'
+/// balances on every tick. Prod's is an hour (3,600 s, read 2026-11-29).
+#[test]
+fn validate_rejects_a_check_interval_under_a_minute() {
+    for under in [Duration::ZERO, Duration::from_secs(59)] {
+        assert_eq!(
+            Config {
+                books_check_interval: BooksInterval(under),
+                ..Config::default()
+            }
+            .validate(),
+            Err(ConfigError::DurationBelowFloor {
+                field: "books_check_interval_s",
+                duration: under,
+                floor: MIN_BOOKS_CHECK_INTERVAL,
+            })
+        );
+    }
+    for allowed in [MIN_BOOKS_CHECK_INTERVAL, Duration::from_secs(3_600)] {
+        Config {
+            books_check_interval: BooksInterval(allowed),
+            ..Config::default()
+        }
+        .validate()
+        .expect("a minute and an hour are allowed");
+    }
+}
+
 #[test]
 fn validate_rejects_a_check_interval_above_a_year() {
     let over = MAX_TIMER_INTERVAL + Duration::from_secs(1);
