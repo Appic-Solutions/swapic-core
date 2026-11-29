@@ -2071,6 +2071,9 @@ fn a_held_deposit_whose_transfer_landed_is_marked_paid_once() {
             candid::encode_args((r#ref.into_bytes().to_vec(), resolution)).unwrap(),
         )
     };
+    // a refund's gas is read before anything is checked, so the reading is fresh: the
+    // refusal is the transfer asked, not a gas read
+    world.push_reading();
     assert!(matches!(
         resolve(world.admin, DepositResolution::Refund),
         Err(PoolError::NotAllowed(_))
