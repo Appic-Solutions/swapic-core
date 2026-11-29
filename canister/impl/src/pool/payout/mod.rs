@@ -1440,6 +1440,11 @@ async fn via_icp(
                 via.pool
             )));
         }
+        // never at any price: the way back gives at least what the inbound way back does of
+        // what the first leg sold (a thin or pushed hub pool is never sold into at 1)
+        let sold = progress.swap.amount_in.unwrap_or(via.swap_in);
+        let least_back = super::icp_swap::way_back_least(sold)
+            .ok_or_else(|| Stop::Failed("the ckUSDC sold overflows".to_string()))?;
         let spec = LegSpec {
             id: payout.id,
             leg: Some(LEG_BACK),
@@ -1447,7 +1452,7 @@ async fn via_icp(
             token_in: via.icp,
             token_out: via.ckusdc,
             amount_in: amount_back,
-            least: TokenAmount::ONE,
+            least: least_back,
             fee_in: fee_icp,
             fee_out: via.fee_ck,
             pays_out: false,
@@ -1459,6 +1464,20 @@ async fn via_icp(
         }
         match legs::run(ledgers, spec, back, clock, guard).await? {
             LegEnd::Out(_) => {}
+            // once more on the next drive, then a human
+            LegEnd::Short(quoted) if back.declined == 0 => {
+                record(
+                    PoolStep::SwapDeclined {
+                        r#ref: payout.id,
+                        why: format!(
+                            "the way back quotes {quoted}, below the {least_back} it must give"
+                        ),
+                        leg: Some(LEG_BACK),
+                    },
+                    clock(),
+                )?;
+                return Err(Stop::Later);
+            }
             LegEnd::Short(_) | LegEnd::NoPair | LegEnd::NotDone(_) => return Err(Stop::Failed(
                 "ALERT: the ICP could not be swapped back to ckUSDC; the payout waits for a human"
                     .to_string(),

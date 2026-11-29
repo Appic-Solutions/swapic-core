@@ -1968,11 +1968,11 @@ fn a_second_leg_short_pays_everything_as_ckusdc() {
         crate::storage::init();
         let r#ref = arrived_via_icp(5_000);
         let pools = Pools::default();
-        // the ICP/ckUSDC pool: the chained check, the first leg, then the way back's quote
-        pools
-            .quotes
-            .borrow_mut()
-            .insert(icp_pool(), vec![TokenAmount::from(1_000_030_u64)]);
+        // the ICP/ckUSDC pool: the first leg's round, then the way back's quote
+        pools.quotes.borrow_mut().insert(
+            icp_pool(),
+            vec![TokenAmount::from(1_000_030_u64), usdc(98)],
+        );
         // the token's pool: 14,000 when the legs are planned, then 6,999 for the second leg
         pools.quotes.borrow_mut().insert(
             token_icp_pool(),
@@ -1995,7 +1995,9 @@ fn a_second_leg_short_pays_everything_as_ckusdc() {
         pools.outs.borrow_mut().insert(icp_pool(), Some(usdc(98)));
         block_on(drive_deposit(&pools, r#ref, clock, &open_pool)).unwrap();
         let calls = pools.calls.borrow();
-        assert!(calls.contains(&"swap icp/ckusdc 1000000 at least 1".to_string()));
+        // never at any price: at least what the inbound way back gives of what was sold
+        let least_back = crate::pool::icp_swap::way_back_least(less(99, 2)).unwrap();
+        assert!(calls.contains(&format!("swap icp/ckusdc 1000000 at least {least_back}")));
         assert!(!calls.iter().any(|call| call.starts_with("swap token/icp")));
         // all of it, as ckUSDC, never a mix: the 98 the way back brought less its
         // withdrawal's fee and the transfer's, the first leg's 99 spent
@@ -2018,10 +2020,10 @@ fn a_way_back_that_fails_stops_for_a_human() {
         crate::storage::init();
         let r#ref = arrived_via_icp(5_000);
         let pools = Pools::default();
-        pools
-            .quotes
-            .borrow_mut()
-            .insert(icp_pool(), vec![TokenAmount::from(1_000_030_u64)]);
+        pools.quotes.borrow_mut().insert(
+            icp_pool(),
+            vec![TokenAmount::from(1_000_030_u64), usdc(98)],
+        );
         pools.quotes.borrow_mut().insert(
             token_icp_pool(),
             vec![TokenAmount::from(14_000_u32), TokenAmount::from(6_999_u32)],
@@ -2046,6 +2048,49 @@ fn a_way_back_that_fails_stops_for_a_human() {
             Some(TokenAmount::ZERO),
             "the pool refused before the deposit"
         );
+    });
+}
+
+/// The way back from ICP is never sold at any price: a hub pool quoting below what the
+/// inbound way back would give of what the first leg sold declines once, then the payout
+/// stops for a human, nothing sold. Before, it sold all the ICP at a least of 1, and the
+/// recipient got what a thin or pushed pool gave.
+#[test]
+fn a_way_back_quoting_below_its_floor_never_sells() {
+    on_fresh_memory(|| {
+        crate::storage::init();
+        let r#ref = arrived_via_icp(5_000);
+        let pools = Pools::default();
+        // the hub pool pushed 40% off by the time the way back is quoted
+        pools.quotes.borrow_mut().insert(
+            icp_pool(),
+            vec![TokenAmount::from(1_000_030_u64), usdc(60)],
+        );
+        pools.quotes.borrow_mut().insert(
+            token_icp_pool(),
+            vec![TokenAmount::from(14_000_u32), TokenAmount::from(6_999_u32)],
+        );
+        pools
+            .outs
+            .borrow_mut()
+            .insert(icp_pool(), Some(TokenAmount::from(1_000_030_u64)));
+        // the second leg declined once
+        assert_eq!(
+            block_on(drive_deposit(&pools, r#ref, clock, &open_pool)),
+            Err(Stop::Later)
+        );
+        // short again: the way back is quoted below its floor, declined once
+        assert_eq!(
+            block_on(drive_deposit(&pools, r#ref, clock, &open_pool)),
+            Err(Stop::Later)
+        );
+        assert_eq!(deposit(&r#ref).unwrap().payout.back.unwrap().declined, 1);
+        // and again: a human
+        let stop = block_on(drive_deposit(&pools, r#ref, clock, &open_pool)).unwrap_err();
+        assert!(matches!(stop, Stop::Failed(ref why) if why.starts_with("ALERT")));
+        let calls = pools.calls.borrow();
+        assert!(!calls.iter().any(|call| call.starts_with("swap icp/ckusdc 1000000")));
+        assert!(pools.transfers().is_empty());
     });
 }
 
