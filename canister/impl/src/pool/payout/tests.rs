@@ -480,11 +480,11 @@ fn a_transfer_never_sent_is_asked_again_and_paid() {
         fake.quote.set(Some(TokenAmount::from(8_000_u32)));
         fake.swap_out.set(Some(TokenAmount::from(7_900_u32)));
         fake.transfer_not_sent.set(true);
-        // counted, so a ledger that never takes it reaches a human with the attempts (K9 of
-        // the final review)
+        // asked again, uncounted: a full queue, a ledger's own TemporarilyUnavailable pass
+        // (Y4 of the xhigh review: counting those failed payouts that would have gone through)
         assert!(matches!(
             block_on(drive_deposit(&fake, r#ref, clock, &open_pool)),
-            Err(Stop::Failed(why)) if why.contains("never sent")
+            Err(Stop::Retry(_))
         ));
         let waiting = deposit(&r#ref).unwrap();
         assert!(!waiting.payout.sent.unwrap().lost.0, "never lost");
@@ -2314,4 +2314,16 @@ fn only_so_many_reads_go_out_beside_pulls() {
     assert!(room_for_a_read(READS_OUT_AT_MOST - 1));
     assert!(!room_for_a_read(READS_OUT_AT_MOST));
     assert!(!room_for_a_read(u32::MAX));
+}
+
+/// Only a transfer that can never be sent (no such ledger) counts toward a payout's attempts.
+#[test]
+fn only_a_ledger_that_does_not_exist_is_never_sendable() {
+    assert!(crate::ic::never_sendable(
+        "icrc1_transfer: DestinationInvalid: no such canister"
+    ));
+    assert!(!crate::ic::never_sendable("icrc1_transfer: SysTransient: queue full"));
+    assert!(!crate::ic::never_sendable(
+        "the ledger is temporarily unavailable"
+    ));
 }

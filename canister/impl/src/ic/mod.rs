@@ -95,6 +95,13 @@ pub(crate) fn ledger_rejected(
     }
 }
 
+/// Whether a call answered never sent with `why` can never be sent (no such canister, as
+/// [`rejected`] and [`ledger_rejected`] name it), not merely not now (a full queue, a frozen
+/// callee, a ledger's own `TemporarilyUnavailable`).
+pub(crate) fn never_sendable(why: &str) -> bool {
+    why.contains("DestinationInvalid")
+}
+
 /// What ic-cdk 0.17 answers, with no callee involved, when `call_perform` fails: the call
 /// never left the canister.
 const SEND_FAILED: &str = "Couldn't send message";

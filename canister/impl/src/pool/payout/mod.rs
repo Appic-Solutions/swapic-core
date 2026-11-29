@@ -1129,9 +1129,9 @@ async fn send_out(
             }
             // a refusal counts whatever its line does: one not recorded leaves the transfer
             // asked, which only blocks a refund (the safe way). One never sent is noted the
-            // same (it cannot have landed, on any ledger) and counted too, so a ledger that
-            // never takes it (deleted, frozen) reaches a human with the payout's attempts
-            // (before, it was asked again every pass, uncounted, for good)
+            // same (it cannot have landed, on any ledger) and asked again, uncounted, unless it
+            // can never be sent (no such ledger): counted then, so it reaches a human with the
+            // payout's attempts (a frozen ledger's payout is alerted late by the watcher)
             if matches!(error, CallError::Refused(_) | CallError::NotSent(_)) {
                 if let Err(refused) =
                     pool_store::record_at(PoolStep::TransferRefused { r#ref: payout.id }, clock())
@@ -1142,8 +1142,10 @@ async fn send_out(
                     ));
                 }
             }
-            if let CallError::NotSent(why) = error {
-                return Err(Stop::Failed(format!("{what} was never sent: {why}")));
+            if let CallError::NotSent(why) = &error {
+                if crate::ic::never_sendable(why) {
+                    return Err(Stop::Failed(format!("{what} can never be sent: {why}")));
+                }
             }
             Err(call_stop(what, error))
         }
