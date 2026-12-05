@@ -11,6 +11,10 @@
 //!   the paid line, once.
 //! - `Retry`: back on the path it stopped on, nothing moved: an ICP swap's legs that stopped on
 //!   their way back are quoted again, once the pool is healthy.
+//! - `NotSwapped` ([`not_swapped`]): an ICP swap stopped because its first sale began and never
+//!   answered, which the controller found never took the user's token. Its sale is undone at
+//!   no cost after the canister's own read of the pool, and its refund follows as any undone
+//!   sale's.
 //!
 //! A deposit's payout stopped on ICP (`DepositStatus::PayoutFailed`) and an ICP stake whose
 //! pull can no longer be asked are not payouts from the Base pocket, keyed by a ref and an op
@@ -22,13 +26,13 @@ pub mod stake;
 mod tests;
 
 use crate::ic::{CallError, LedgerTransfer, Party};
-use crate::pool::payout::DEDUP_WINDOW;
+use crate::pool::payout::{Ledgers, DEDUP_WINDOW};
 use crate::storage::pool as pool_store;
 use candid::Principal;
 use settlement_api::types::pool::{PayoutResolution as WireResolution, PoolError};
-use types::pool::payout::{EvmPayout, PayoutResolution, PayoutStatus};
-use types::pool::{IcpAccount, PoolStep};
-use types::Timestamp;
+use types::pool::payout::{EvmPayout, PayoutKind, PayoutResolution, PayoutStatus};
+use types::pool::{evm_payout_ref, IcpAccount, PayoutPath, PoolHeld, PoolStep, SwapLeg};
+use types::{Timestamp, TokenAmount};
 
 /// What a controller's resolution reads of an ICRC ledger, so a door runs the same against a
 /// fake.
@@ -121,6 +125,12 @@ pub fn resolve(
         WireResolution::Refund => (PayoutResolution::Refund, Some(refund_at(&payout, now))),
         WireResolution::MarkPaid => (PayoutResolution::MarkPaid, None),
         WireResolution::Retry => (PayoutResolution::Retry, None),
+        // it reads the pool before anything is written: `not_swapped`, asked by the door
+        WireResolution::NotSwapped => {
+            return Err(PoolError::NotAllowed(
+                "NotSwapped reads the pool first: resolve_payout asks it".to_string(),
+            ))
+        }
     };
     record(
         PoolStep::PayoutResolved {
@@ -142,4 +152,126 @@ pub fn resolve(
         )?;
     }
     Ok(())
+}
+
+/// An ICP swap's first sale that began and never answered: where it was asked, and what the
+/// pool held of the canister's just before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Unanswered {
+    pool: Principal,
+    token_in: Principal,
+    token_out: Principal,
+    before: PoolHeld,
+    sale: SwapLeg,
+}
+
+/// Payout `id`, if it is an ICP swap stopped for a human with its first sale begun and
+/// unanswered (no output, not undone), read before its pool's holdings were: that sale.
+fn unanswered(id: u64) -> Result<Unanswered, PoolError> {
+    let refused = |why: &str| PoolError::NotAllowed(why.to_string());
+    let payout = pool_store::payout(id).ok_or(PoolError::Unknown)?;
+    if !matches!(payout.status, PayoutStatus::Failed(_)) {
+        return Err(PoolError::NotAllowed(format!(
+            "the payout is {:?}, not stopped for a human",
+            payout.status
+        )));
+    }
+    let PayoutKind::IcpSwap(terms) = payout.kind else {
+        return Err(refused("only an ICP swap's sale is undone"));
+    };
+    let legs = payout
+        .legs
+        .as_ref()
+        .ok_or_else(|| refused("its sale never began"))?;
+    let sale = legs.swap;
+    if !sale.begun || sale.out.is_some() || sale.undone.is_some() {
+        return Err(refused("its first sale is not begun and unanswered"));
+    }
+    let before = sale
+        .before
+        .ok_or_else(|| refused("its sale began before the pool's holdings were read"))?;
+    let (pool, token_out) = match legs.attempt.map(|attempt| attempt.path) {
+        Some(PayoutPath::Icpswap { pool }) => {
+            let ckusdc = pool_store::ledger()
+                .settings
+                .map(|settings| settings.ckusdc_ledger)
+                .ok_or_else(|| refused("the pool has no settings"))?;
+            (pool, ckusdc)
+        }
+        Some(PayoutPath::IcpswapVia { first, icp, .. }) => (first, icp),
+        Some(PayoutPath::Ckusdc) | None => return Err(refused("its path sells nothing")),
+    };
+    Ok(Unanswered {
+        pool,
+        token_in: terms.token_in,
+        token_out,
+        before,
+        sale,
+    })
+}
+
+/// `resolve_payout(NotSwapped)`'s body, the guards given: an ICP swap stopped because its first
+/// sale began and never answered ("the ICPSwap swap's outcome is unknown"), which a controller
+/// found never took the user's token (the token's ledger shows no pull by the pool after the
+/// canister's). The canister reads the pool first: anything of its own there above what it
+/// held just before the sale may be the sale's, and refuses this (a human looks again).
+/// Else, with no await between them, the payout goes back on its path (`PayoutResolved`
+/// `Retry`) and its sale is undone at no cost (`SwapUndone`), the lines a sale never sent
+/// writes: the drive undoes the payout and refunds the token, less the fees its approval and
+/// the refund's transfer took.
+pub async fn not_swapped(
+    ledgers: &impl Ledgers,
+    halted: impl Fn() -> bool,
+    is_controller: bool,
+    id: u64,
+    now: impl Fn() -> Timestamp,
+) -> Result<(), PoolError> {
+    crate::pool::controller_only(halted(), is_controller, "resolves a payout")?;
+    let read = unanswered(id)?;
+    let unavailable =
+        |error: CallError| PoolError::Unavailable(format!("the pool was not read: {error}"));
+    let zero_for_one = ledgers
+        .direction(read.pool, read.token_in, read.token_out)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| PoolError::NotAllowed("the pool does not trade the pair".to_string()))?;
+    let (unused0, unused1) = ledgers.unused(read.pool).await.map_err(unavailable)?;
+    // as the sale's own read holds it: what it sold, and what it buys
+    let (sold, bought) = if zero_for_one {
+        (unused0, unused1)
+    } else {
+        (unused1, unused0)
+    };
+    if sold > read.before.ckusdc || bought > read.before.token {
+        return Err(PoolError::NotAllowed(format!(
+            "the pool holds {sold} and {bought} of the canister's, above the {} and {} before \
+             the sale: the sale may have moved money",
+            read.before.ckusdc, read.before.token
+        )));
+    }
+    // what was checked is what the lines are written on
+    crate::pool::controller_only(halted(), is_controller, "resolves a payout")?;
+    if unanswered(id)? != read {
+        return Err(PoolError::NotAllowed(
+            "the payout moved while the pool was read".to_string(),
+        ));
+    }
+    let at = now();
+    record(
+        PoolStep::PayoutResolved {
+            id,
+            resolution: PayoutResolution::Retry,
+            refund_at: None,
+        },
+        at,
+    )?;
+    record(
+        PoolStep::SwapUndone {
+            r#ref: evm_payout_ref(id),
+            cost: TokenAmount::ZERO,
+            withdrawn: TokenAmount::ZERO,
+            leg: None,
+        },
+        at,
+    )
 }

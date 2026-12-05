@@ -189,17 +189,26 @@ pub async fn resolve_ck_withdrawal(id: u64, resolution: CkResolution) -> Result<
 /// (`Failed`), resolved once. `Refund`: back on its undo, an ICP swap's refund asked next (all
 /// its ckUSDC less one ledger fee, or its token), a withdrawal's shares minted back at once;
 /// the controller checked no refund went out before. `MarkPaid`: its signed order ran after
-/// all, and its paid line is booked.
+/// all, and its paid line is booked. `NotSwapped`: an ICP swap whose first sale began and
+/// never answered, and never took the user's token (the controller checked the token's
+/// ledger): refused if the pool holds anything of the canister's above what it held before the
+/// sale, else the sale is undone at no cost and the token refunded, less the fees its approval
+/// and the refund's transfer took.
 #[update]
-pub fn resolve_payout(id: u64, resolution: PayoutResolution) -> Result<(), PoolError> {
+pub async fn resolve_payout(id: u64, resolution: PayoutResolution) -> Result<(), PoolError> {
     let caller = ic_cdk::api::caller();
-    pool::resolve::resolve(
-        is_halted(),
-        ic_cdk::api::is_controller(&caller),
-        id,
-        resolution,
-        pool::now(),
-    )
+    let is_controller = ic_cdk::api::is_controller(&caller);
+    if resolution == PayoutResolution::NotSwapped {
+        return pool::resolve::not_swapped(
+            &pool::payout::Live,
+            is_halted,
+            is_controller,
+            id,
+            pool::now,
+        )
+        .await;
+    }
+    pool::resolve::resolve(is_halted(), is_controller, id, resolution, pool::now())
 }
 
 /// Controller-only, refused while halted: an EVM to ICP deposit held for a

@@ -137,6 +137,10 @@ pub enum PayoutResolution {
     MarkPaid,
     /// Back on the path it stopped on: stopped legs quoted again, a ck withdrawal read again.
     Retry,
+    /// An ICP swap whose first sale began and never answered, and never took the user's token
+    /// (checked on the token's ledger): its sale undone at no cost once the canister read
+    /// nothing of it at the pool, then refunded as any undone sale.
+    NotSwapped,
 }
 
 /// A controller's answer to a withdrawal through the ck minter (`resolve_ck_withdrawal`).
