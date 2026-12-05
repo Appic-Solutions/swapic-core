@@ -696,6 +696,10 @@ type PayoutPlan = record { order : blob; gas_limit : nat64 };
 // its user (an ICP swap's refund, a withdrawal's shares minted back), or its signed order
 // found paid.
 type PayoutResolution = variant {
+  // An ICP swap whose first sale began and never answered, and never took the user's token
+  // (checked on the token's ledger): its sale undone at no cost once the canister read
+  // nothing of it at the pool, then refunded as any undone sale.
+  NotSwapped;
   Refund;
   MarkPaid;
   // Back on the path it stopped on: stopped legs quoted again, a ck withdrawal read again.
@@ -1376,7 +1380,11 @@ service : (InitArg) -> {
   // (`Failed`), resolved once. `Refund`: back on its undo, an ICP swap's refund asked next (all
   // its ckUSDC less one ledger fee, or its token), a withdrawal's shares minted back at once;
   // the controller checked no refund went out before. `MarkPaid`: its signed order ran after
-  // all, and its paid line is booked.
+  // all, and its paid line is booked. `NotSwapped`: an ICP swap whose first sale began and
+  // never answered, and never took the user's token (the controller checked the token's
+  // ledger): refused if the pool holds anything of the canister's above what it held before the
+  // sale, else the sale is undone at no cost and the token refunded, less the fees its approval
+  // and the refund's transfer took.
   resolve_payout : (nat64, PayoutResolution) -> (Result_6);
   // Controller-only, refused while halted: an ICP stake whose pull's answer
   // was lost, past the ledger's deduplication window (23 hours after it started; the canister

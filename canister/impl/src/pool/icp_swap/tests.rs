@@ -198,6 +198,10 @@ struct Fake {
     out: Cell<Option<TokenAmount>>,
     /// The swap's call never leaves the canister (ic-cdk's failed send).
     swap_not_sent: Cell<bool>,
+    /// The swap's call never answers.
+    swap_unanswered: Cell<bool>,
+    /// What the pool holds of the canister's, unused, as token0 and token1: none, nothing.
+    held: Cell<Option<(TokenAmount, TokenAmount)>>,
     /// A pool's own quote and swap answer, over the ones above.
     quotes: RefCell<BTreeMap<Principal, TokenAmount>>,
     outs: RefCell<BTreeMap<Principal, TokenAmount>>,
@@ -389,6 +393,9 @@ impl Ledgers for Fake {
         if self.swap_not_sent.replace(false) {
             return Err(CallError::NotSent("SysTransient: Couldn't send message".into()));
         }
+        if self.swap_unanswered.get() {
+            return Err(CallError::Unknown("SysUnknown: no answer".into()));
+        }
         if let Some(out) = self.outs.borrow().get(&pool) {
             return Ok(*out);
         }
@@ -398,7 +405,7 @@ impl Ledgers for Fake {
     }
 
     async fn unused(&self, _pool: Principal) -> Result<(TokenAmount, TokenAmount), CallError> {
-        Ok((TokenAmount::ZERO, TokenAmount::ZERO))
+        Ok(self.held.get().unwrap_or((TokenAmount::ZERO, TokenAmount::ZERO)))
     }
 
     async fn withdraw(
@@ -607,6 +614,79 @@ fn a_sale_never_sent_refunds_as_a_refused_one() {
             pool_store::payout(id).unwrap().status,
             PayoutStatus::Undone(_)
         ));
+    });
+}
+
+/// A sale that began and never answered, with nothing of it at the pool, stops for a human
+/// (prod payouts 16 and 17, 2026-12-05: ICPSwap's pool was switched off and never pulled the
+/// ICP). `resolve_payout(NotSwapped)` refuses while the pool holds anything of the canister's
+/// above its reading before the sale; with nothing there, the sale is undone at no cost and
+/// the token goes back as a refused sale's does, less the approval's fee and the transfer's.
+#[test]
+fn a_sale_that_never_answered_is_undone_by_a_controller_and_refunded() {
+    on_fresh_memory(|| {
+        crate::storage::init();
+        pool_with(usdc(500));
+        let mut request = request(token(), TokenAmount::from(5_000_000_u64), usdc(2));
+        request.terms.premium = TokenAmount::from(4 * FEE);
+        let id = open(&request);
+        let fake = Fake::default();
+        fake.quote.set(Some(TokenAmount::from(2_100_000_u64)));
+        fake.swap_unanswered.set(true);
+        assert!(matches!(
+            block_on(drive(&fake, id, clock, &open_pool)),
+            Err(Stop::Failed(why)) if why.contains("outcome is unknown")
+        ));
+        record_at(
+            PoolStep::PayoutStopped {
+                id,
+                why: "ALERT: its drive failed 10 times in a row".to_string(),
+            },
+            at(11),
+        )
+        .unwrap();
+        let resolve = |controller| {
+            block_on(crate::pool::resolve::not_swapped(
+                &fake,
+                || false,
+                controller,
+                id,
+                clock,
+            ))
+        };
+        assert!(matches!(resolve(false), Err(PoolError::NotAllowed(_))));
+        fake.held.set(Some((TokenAmount::from(1_u8), TokenAmount::ZERO)));
+        assert!(matches!(
+            resolve(true),
+            Err(PoolError::NotAllowed(why)) if why.contains("may have moved money")
+        ));
+        assert!(matches!(
+            pool_store::payout(id).unwrap().status,
+            PayoutStatus::Failed(_)
+        ));
+        fake.held.set(None);
+        assert_eq!(resolve(true), Ok(()));
+        // once: the sale is no longer unanswered
+        assert!(matches!(resolve(true), Err(PoolError::NotAllowed(_))));
+        block_on(drive(&fake, id, clock, &open_pool)).unwrap();
+        let transfers: Vec<_> = fake.transfers.borrow().values().copied().collect();
+        assert_eq!(
+            transfers,
+            vec![(token(), account(6), TokenAmount::from(4_998_000_u64))]
+        );
+        assert_eq!(
+            fake.calls
+                .borrow()
+                .iter()
+                .filter(|call| call.starts_with("swap"))
+                .count(),
+            1
+        );
+        assert!(matches!(
+            pool_store::payout(id).unwrap().status,
+            PayoutStatus::Undone(_)
+        ));
+        assert!(ledger().lines().open.is_empty());
     });
 }
 
